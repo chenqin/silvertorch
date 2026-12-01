@@ -274,6 +274,601 @@ For end-to-end CPU/GPU consistency tests and batched-query examples, see
 
 ---
 
+## Optional: filtered graph search with cuVS CAGRA (two-hop)
+
+This section describes an experimental addition that exists only in the fork
+[chenqin/silvertorch](https://github.com/chenqin/silvertorch). It is not part
+of `meta-recsys/silvertorch` or of the `silvertorch` package on PyPI, and the
+contacts at the top of this file do not maintain it. To use it, clone the
+fork, check out its `cuvs-two-hop` branch and build from that checkout
+(`pip install --no-build-isolation -e .`, as under "Installation" above);
+`pip install silvertorch` and the upstream repository do not contain these
+files. Questions about it belong to the fork.
+
+### 1. What it is
+
+An optional extension that runs the cuVS CAGRA graph search under SilverTorch
+filter masks, as an alternative to scanning IVF clusters with
+`fused_kmean_ann`. The search uses cuVS's `PASSING_TWO_HOP` filter expansion:
+distances are computed only for rows that pass the filter, only those rows
+are kept and expanded, and from a row the search reaches its passing graph
+neighbours and, through each neighbour that fails, that neighbour's passing
+neighbours. Every query of a batch can have its own mask.
+
+| Piece | Built | Devices | Purpose |
+|---|---|---|---|
+| `torch.ops.st.filtering_bit_mask_to_bitset` | always (`silvertorch._C`) | CPU, CUDA | converts SilverTorch masks to cuVS bitsets and counts the passing rows |
+| `torch.ops.st.cagra_build` | optional (`silvertorch._C_cuvs`) | CUDA | builds a CAGRA graph over an embedding table |
+| `torch.ops.st.cagra_two_hop_search` | optional (`silvertorch._C_cuvs`) | CUDA | filtered graph search |
+| `CagraTwoHopSearchModule`, `CagraTwoHopSearchModuleBuilder` | always (`silvertorch.modules`) | CUDA to run | `nn.Module` wrapper: padding, mask conversion, search, routing hint |
+| `silvertorch.ops.cagra_utils` | always, pure torch | any | `pad_rows_for_cagra`, mask packing helpers, exact reference search |
+
+There is no index object. The index is two plain tensors that you pass on
+every call: the embedding table `(N, D)` and the graph, int32 `(N, G)`. Save
+and load them with `torch.save` / `torch.load`.
+
+### 2. Build switch
+
+```bash
+# Adjust the path to your cuVS install prefix.
+SILVERTORCH_CUVS_PREFIX=/path/to/cuvs-prefix pip install --no-build-isolation -e .
+```
+
+- **The cuVS build.** The extension needs two search parameters,
+  `cagra::search_params::filter_expansion` (`PASSING_TWO_HOP`) and
+  `cagra::search_params::query_bitsets`. They exist in the fork
+  [chenqin/cuvs](https://github.com/chenqin/cuvs) at commit
+  `f033c029d522334db9eac400cc19d58463d1a523` (cuVS version 27.02.00), which
+  also changes the MULTI_CTA search kernels. `NVIDIA/cuvs` `main` did not
+  have the two parameters at its commit `99f8f00e` (2026-11-24). With a cuVS
+  that lacks them the build stops and names the missing parameter. Every
+  build, test and number in this section used that fork commit.
+- **The prefix.** The build checks for `include/cuvs/neighbors/cagra.hpp`,
+  `include/rapids/libcudacxx` and `lib/libcuvs.so`, and links `libcuvs.so`,
+  `librmm.so` and `librapids_logger.so` from `<prefix>/lib`. `cmake --install`
+  of cuVS alone does not produce this layout: see "Building the cuVS prefix"
+  below.
+- cuVS and PyTorch must be built against the same CUDA major version, and
+  `CUDA_HOME` must be set (the extension needs the CUDA build).
+- A host compiler with C++20 is needed for one file; it is taken from `CXX`
+  (default `g++`).
+
+**What was tested.** One GPU configuration: NVIDIA B200 GPUs
+(`TORCH_CUDA_ARCH_LIST=10.0`), CUDA 12.8.1, torch 2.8.0+cu128, Python 3.12,
+gcc 13.3 and the cuVS commit above. Both variants (with and without the
+variable) were built there with `python setup.py build_ext --inplace`, and
+the test suite was run on one device and, for the cuVS variant, on two. The
+`pip install` command above was run once in a container, with `--prefix`
+and `--no-deps` added because its site-packages directory was read-only,
+and a non-editable `pip install --target` with the variable was run too.
+The default extension was also built without CUDA (macOS arm64, Python 3.9,
+torch 2.8.0): the CPU tests pass there and the CUDA tests skip. Not run:
+other GPU models and architectures, the other rows of the tested matrix
+above (the matrix was not re-run for this tree, whose default extension
+contains a new op with a CUDA kernel), and more than two devices.
+
+**Building the cuVS prefix.** These are the steps that produced the prefix
+used here, condensed from the scripts that ran; they were not run again in
+this form. Toolchain: the CUDA 12.8.1 toolkit, gcc 13.3, cmake 4.4 (the fork
+needs cmake 4.3 or later) and ninja.
+
+```bash
+git clone https://github.com/chenqin/cuvs.git
+git -C cuvs checkout f033c029d522334db9eac400cc19d58463d1a523
+P=/path/to/cuvs-prefix
+
+cmake -S cuvs/cpp -B cuvs-build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$P" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_FIND_USE_INSTALL_PREFIX=OFF \
+    -DCMAKE_CUDA_ARCHITECTURES=100-real \
+    -DBUILD_TESTS=OFF -DBUILD_C_TESTS=OFF -DBUILD_CUVS_BENCH=OFF \
+    -DBUILD_MNMG_TESTS=OFF -DBUILD_MG_ALGOS=OFF \
+    -DBUILD_C_LIBRARY=ON -DCUVS_COMPILE_DYNAMIC_ONLY=ON \
+    -DCUDA_STATIC_MATH_LIBRARIES=OFF -DCUVS_STATIC_RAPIDS_LIBRARIES=OFF \
+    -DDETECT_CONDA_ENV=OFF -DDISABLE_DEPRECATION_WARNINGS=ON \
+    -DCMAKE_CXX_FLAGS="-Wno-error=maybe-uninitialized" \
+    -DCMAKE_CUDA_FLAGS="-Xcompiler=-Wno-error=maybe-uninitialized"
+cmake --build cuvs-build
+
+# cuVS itself, then every dependency its build fetched (RAFT, RMM,
+# rapids_logger, ...): the first command does not install them.
+cmake --install cuvs-build --prefix "$P"
+for d in cuvs-build/_deps/*-build; do
+    if [ -f "$d/cmake_install.cmake" ]; then cmake --install "$d" --prefix "$P"; fi
+done
+
+# The CCCL headers that cuVS was compiled with (thrust, cub, libcudacxx) are
+# installed by none of the above. Copy them to where the extension's build
+# looks for them.
+CCCL=$(grep -E '^CCCL_SOURCE_DIR:' cuvs-build/CMakeCache.txt | cut -d= -f2)
+mkdir -p "$P/include/rapids/libcudacxx"
+cp -a "$CCCL/thrust/thrust" "$CCCL/cub/cub" "$P/include/rapids/"
+cp -a "$CCCL/libcudacxx/include/cuda" "$CCCL/libcudacxx/include/nv" \
+    "$P/include/rapids/libcudacxx/"
+```
+
+- `CMAKE_CUDA_ARCHITECTURES=100-real` is the architecture of a B200: set
+  your GPU's. `CMAKE_INSTALL_LIBDIR=lib` matters, because the extension's
+  build looks in `<prefix>/lib` and not in `lib64`. The two
+  `-Wno-error=maybe-uninitialized` flags were set because an earlier build
+  of the fork with gcc 13.3 had stopped on that warning; this build was not
+  tried without them.
+- The prefix then holds `lib/{libcuvs.so, librmm.so, librapids_logger.so,
+  libkvikio.so}` and `include/{cuvs, raft, rmm, rapids_logger,
+  rapids/{thrust, cub, libcudacxx/{cuda, nv}}}`, among others.
+- The fork's build fetches rapids-cmake, RAFT, RMM and kvikio from their
+  `main` branches at configure time, so a later build gets other commits
+  and may not compile. The build used here resolved to rapids-cmake
+  `5489a8cd`, RAFT `d107c555`, RMM `3762e0bd`, kvikio `6d1effdb` and
+  CCCL 3.7.0 (`37f7afdf`).
+
+Verify:
+
+```python
+from silvertorch.ops._load_cuvs_ops import HAS_CUVS, LOAD_ERROR
+print(HAS_CUVS, LOAD_ERROR)   # True None
+```
+
+Without the variable only the default extension `silvertorch._C` is built,
+which now also contains `filtering_bit_mask_to_bitset`; no cuVS code is
+compiled or linked. `HAS_CUVS` is `False`, `cagra_build` and
+`cagra_two_hop_search` are not registered, and the cuVS tests skip. The
+module classes and `cagra_utils` are there on every build.
+
+Rebuilding:
+
+- A rebuild with the variable set notices a changed prefix (another path, or
+  the same path with a rebuilt `libcuvs.so`, `cuvs/version_config.h` or
+  `cuvs/neighbors/cagra.hpp`), a changed `CXX` and changed compile flags: the
+  cuVS file is recompiled and `silvertorch._C_cuvs` relinked. Other header
+  changes inside the prefix are not tracked; use `build_ext --force` after
+  one. This tracking decides only in a build without ninja: with ninja
+  (torch's default when it is installed) every build recompiles the cuVS file
+  and relinks both extensions, changed or not.
+- A rebuild without the variable does not remove an extension built earlier.
+  A leftover `silvertorch/_C_cuvs*.so` (in the source tree after an in-place
+  build, or under `build/`) is still imported, and `HAS_CUVS` stays `True`.
+  Delete those files and `build/` to switch the extension off.
+
+### 3. Usage example (ops)
+
+```python
+import silvertorch.ops._load_ops  # noqa: F401
+import torch
+from silvertorch.ops._load_cuvs_ops import HAS_CUVS, LOAD_ERROR
+
+assert HAS_CUVS, LOAD_ERROR
+device = torch.device("cuda")
+
+# ----- A corpus: 20,000 rows, one feature ("category", 20 values) -----
+N, D, B, TOP_K = 20_000, 64, 8, 10
+torch.manual_seed(0)
+embeddings = torch.randn(N, D, device=device)   # float32, D % 4 == 0
+queries = torch.randn(B, D, device=device)
+
+feature_ids = torch.tensor([1], dtype=torch.int32, device=device)
+feature_offsets = torch.arange(N + 1, dtype=torch.long, device=device)
+feature_values = torch.arange(N, dtype=torch.long, device=device) % 20
+
+K, HASH_K = 4, 7
+bloom_index, bundle_b_offsets = torch.ops.st.bloom_index_build(
+    feature_ids, feature_offsets, feature_values, 32.0, K
+)
+
+# ----- One filter per query -----
+expressions = [f"1:{b % 20}" for b in range(B)]
+_, [plans_data, plans_offsets] = torch.ops.st.parse_expression_query_batch(
+    expressions, torch.full((B,), K, dtype=torch.long), HASH_K, True, 5
+)
+
+# 1. Bloom search with the packed output: int64 (B, words), MSB-first.
+mask = torch.ops.st.bloom_index_search_batch(
+    bloom_index, bundle_b_offsets,
+    plans_data.to(device), plans_offsets.to(device),
+    K, HASH_K, False,   # return_bool_mask=False
+)
+
+# 2. Convert to the cuVS layout: int32 (B, 2 * ceil(N / 64)), LSB-first.
+#    pass_counts is int64 (B,): rows that pass each mask.
+bitset, pass_counts = torch.ops.st.filtering_bit_mask_to_bitset(mask, N)
+
+# 3. Build the graph once, over the rows in the order the masks use.
+graph = torch.ops.st.cagra_build(embeddings, "inner_product")   # int32 (N, 64)
+
+# 4. Search. scores float32 (B, TOP_K), indices int32 (B, TOP_K), best first.
+scores, indices = torch.ops.st.cagra_two_hop_search(
+    embeddings, graph, queries, TOP_K, "inner_product", bitset, itopk_size=256
+)
+
+# One mask shared by the whole batch: a single bitset row and an index of zeros.
+shared = bitset[:1].contiguous()
+scores, indices = torch.ops.st.cagra_two_hop_search(
+    embeddings, graph, queries, TOP_K, "inner_product", shared,
+    filtering_bit_index=torch.zeros(B, dtype=torch.long, device=device),
+    itopk_size=256,
+)
+```
+
+### 4. Usage example (module)
+
+Continuing from the example above (`embeddings`, `queries`, `mask`):
+
+```python
+from silvertorch.modules import (
+    CagraTwoHopSearchModule,
+    CagraTwoHopSearchModuleBuilder,
+)
+
+module: CagraTwoHopSearchModule = (
+    CagraTwoHopSearchModuleBuilder("inner_product")
+    .set_embeddings(embeddings)       # any width: rows are zero-padded to a 16-byte multiple
+    .set_graph_build_params(graph_degree=64, intermediate_graph_degree=128)
+    .set_search_params(itopk_size=256)
+    .set_scan_below_pass_count(200)   # your threshold; there is no default
+    .set_device(device)
+    .build()                          # builds the graph; or pass one with .set_graph(graph)
+)
+
+# The module takes the int64 SilverTorch mask (the Bloom output) directly.
+scores, indices, use_scan = module(queries, TOP_K, mask)
+```
+
+`use_scan` is a bool `(B,)` routing hint: True where the query's mask passes
+fewer than `scan_below_pass_count` rows. The module always runs the graph
+search for the whole batch and never calls the scan, because the scan needs
+IVF inputs that the module does not hold. To route, run `fused_kmean_ann` for
+the flagged queries on the same mask rows and overwrite their output rows.
+The block below is a sketch with placeholder inputs: unlike the examples
+above it was not run as written.
+
+```python
+rows = use_scan.nonzero().flatten()
+if rows.numel() > 0:
+    # Your IVF inputs: cluster_offsets, the probed cluster_ids / cluster_length
+    # per query, max_tensor_size_per_row, and the scan table and queries. The
+    # scan table must hold the rows in the same order as the graph and the masks.
+    scan_scores, scan_indices = torch.ops.st.fused_kmean_ann(
+        cluster_offsets, cluster_ids[rows], cluster_length[rows],
+        scan_embeddings, scan_queries[rows], max_tensor_size_per_row,
+        mask[rows],                   # one int64 mask row per routed query
+    )
+    # The scan output is wide and unsorted: take the top k before overwriting.
+    top = scan_scores.float().topk(min(TOP_K, scan_scores.size(1)), dim=1)
+    picked = scan_indices.gather(1, top.indices)
+    width = picked.size(1)
+    unfilled = torch.finfo(torch.float32).min     # the graph search's mark for inner product
+    scores[rows] = unfilled
+    indices[rows] = -1
+    scores[rows, :width] = top.values.masked_fill(picked < 0, unfilled)
+    indices[rows, :width] = picked
+```
+
+With a `filtering_bit_index`, gather one mask row per routed query
+(`mask[filtering_bit_index[rows]]`), or pass the `torch.unique(...,
+return_inverse=True)` rows with the inverse as the scan's index: the scan
+needs at least as many queries as mask rows. The scan returns dot products;
+for an `"l2"` module, convert them before mixing them with the squared L2
+distances of the graph search.
+
+### 5. Contracts
+
+**Masks.** Two layouts exist, and the two engines read different ones:
+
+| | SilverTorch `filtering_bit_mask` | cuVS `filtering_bitset` |
+|---|---|---|
+| dtype, shape | int64 `(M, W)` | int32 `(M, W32)` |
+| row `i` passes when | bit `63 - (i % 64)` of word `i // 64` is set (MSB-first) | bit `i & 31` of word `i >> 5` is set (LSB-first, words read as uint32) |
+| width | `W * 64 >= N`; Bloom output is padded to a multiple of 2048 rows and its padding bits are not constant | `W32 >= ceil(N / 32)`; bits at positions `>= N` should be 0 |
+| produced by | `bloom_index_search_batch(..., return_bool_mask=False)` | `filtering_bit_mask_to_bitset` |
+| read by | `fused_kmean_ann` (GPU), `CagraTwoHopSearchModule` | `cagra_two_hop_search` |
+
+- `filtering_bit_mask_to_bitset(filtering_bit_mask, num_docs)` reverses the
+  bits of each 64-bit word and stores it as two little-endian 32-bit words.
+  It returns `bitset`, int32 `(M, 2 * ceil(num_docs / 64))` with every bit at
+  a position `>= num_docs` cleared, and `pass_counts`, int64 `(M,)`. It is a
+  copy: the int64 mask stays valid for the scan.
+- `cagra_two_hop_search` accepts a bitset from any source in the cuVS layout.
+  It rejects an int64 tensor, a row narrower than `ceil(N / 32)` words and an
+  out-of-range `filtering_bit_index`.
+- Rows are shared through `filtering_bit_index`, int64 `(B,)`: query `b` uses
+  bitset row `filtering_bit_index[b]`. Without it there is one row per query.
+- Mask bit `i` and the returned ids are row positions. The graph, the
+  embedding table and the masks must share one row order. A graph built over
+  another order is relabelled once: with `perm[new] = old`,
+  `graph_new = inv_perm[graph_old[perm]]`.
+
+**Rows.**
+
+- `embeddings` and `queries` are float32 or float16, contiguous, of the same
+  dtype and width, on one CUDA device. `1 <= N < 2^31`.
+- Row bytes must be a multiple of 16: `D % 4 == 0` for float32, `D % 8 == 0`
+  for float16. Other widths are rejected, not padded. Zero-pad rows and
+  queries with `silvertorch.ops.cagra_utils.pad_rows_for_cagra`; zero columns
+  change neither metric.
+- The data pointer of `embeddings` must be 16-byte aligned. A table that
+  starts its allocation, or a row slice of one, is; a view at an odd storage
+  offset is not, and `.clone()` fixes it. `pad_rows_for_cagra` and the
+  builder do both the padding and the clone.
+- The ops borrow the tensors for one call and keep nothing.
+
+**Output**, next to `fused_kmean_ann`:
+
+| | `fused_kmean_ann` | `cagra_two_hop_search` |
+|---|---|---|
+| Shape | `(B, max_tensor_size_per_row rounded up to 32)` | `(B, k)` |
+| `indices` | int32 row positions, pad `invalid_index_value` | same |
+| `scores` dtype | embedding dtype (int32 for int8) | float32 always |
+| `scores` meaning | dot product | `"inner_product"`: dot product, descending. `"l2"`: squared L2 distance, ascending |
+| Order in a row | unsorted, holes on GPU | best first; filled slots form a prefix |
+| Unfilled slot | `invalid_index_value`, dtype minimum | `invalid_index_value`; score `-FLT_MAX` (inner product) or `+FLT_MAX` (l2) |
+| Exactness | exact over probed clusters | approximate; varies run to run (about ±0.005 recall in the runs here) |
+| Duplicates | possible | none |
+| Mask | int64 MSB-first; width and index unchecked on GPU | int32 LSB-first; width and index range checked |
+| Fewer than k pass | holes | found rows first, then unfilled slots |
+| Mask rows with an index | needs `B >= M` | any `M >= 1` |
+| Devices | CPU reference and CUDA | CUDA only |
+| Completion | asynchronous | all cuVS work has completed when the op returns |
+
+**Completion.** `cagra_build` and `cagra_two_hop_search` are synchronous:
+they wait for the CUDA stream that is current at the call, run cuVS on its
+own stream, and return when that work has completed. Inputs written on any
+other stream must be complete before the call, as for any torch op.
+
+**Parameters.**
+
+- `1 <= k <= 32 * max(search_width, ceil(itopk_size / 32))`. Raise
+  `itopk_size` for a larger `k`. `search_width` acts only through this
+  maximum: it has no effect below `ceil(itopk_size / 32)`.
+- A call must satisfy `B * k < 2^32` and
+  `max(search_width, ceil(itopk_size / 32)) * min(B, 65535) <= 2^27`. cuVS
+  computes positions in 32 bits beyond that, so the op rejects such a call:
+  split the batch.
+- The graph degree must be in `[1, 224]`. `cagra_build` needs
+  `graph_degree <= intermediate_graph_degree <= N - 1`.
+- `metric` is `"inner_product"` or `"l2"` and must be the metric the graph
+  was built for.
+
+### 6. Known limits
+
+- The search is approximate and not deterministic: results vary from run to
+  run. About ±0.005 recall was seen in the tests and benchmark runs here;
+  that is an observation on those data sets, not a bound.
+- `itopk_size = 64` is cuVS's default, not a recall claim. Measure recall on
+  your data and filters.
+- Very narrow filters, below roughly one passing row in
+  `graph_degree * graph_degree` rows, cannot leave their random seed rows.
+  Route them to the scan with a threshold you set (`scan_below_pass_count`);
+  no default is claimed. When the passing rows are spread uniformly over the
+  table at a rate not far above that, the search converges slowly and needs
+  a much larger `itopk_size` for the same recall. Recall can depend strongly
+  on `itopk_size` above that range too: in the benchmark below, with filters
+  that pass about 2 % of the rows, it is 0.85 at 256 and 0.98 at 1024.
+- Bloom masks are candidate sets: false positives pass through, and plans
+  with `NOT` can also lose true matches. The search returns rows that pass
+  the mask it was given.
+- cuVS allocates device memory outside PyTorch's allocator; no RMM pool is
+  set up. Call `torch.cuda.empty_cache()` before `cagra_build`. Each search
+  call makes a small device allocation whose cost depends on the state of
+  the process (the benchmark below reports it).
+- The first search of each kernel variant links its kernels at run time:
+  about 2 s with a cold NVIDIA compute cache (`~/.nv/ComputeCache`), tens of
+  milliseconds in later processes that share the cache. A new metric, dtype
+  or `itopk_size` can be a new variant.
+- Calls on one device are serialised.
+- More than one CUDA device in one process was run on two B200s only: the
+  two-device test (a search on device 0, a graph build and a search on
+  device 1, then device 0 again) passes there. Two threads searching one
+  device each at the same time were tried once, outside the test suite (300
+  calls per device, correct results). Other GPU pairs and more than two
+  devices were not run.
+- Row order can matter for latency at large `itopk_size`, in a case whose
+  cause is not diagnosed. It was seen on the benchmark's 200,000-row
+  synthetic default, where the rows are in IVF-list order and the filters
+  are made of several whole lists: calls at `itopk_size >= 512` were measured
+  at 2-60 ms per 64-query batch instead of about 1.3 ms. On that table it
+  did not happen with random masks, a filter of a single list, or rows in no
+  particular order, and it reproduced through a direct cuVS caller, so it is
+  behaviour of the cuVS search and not of the op. It was not seen on the
+  46,499,330-row set of the benchmark below: with that table, graph and masks in
+  IVF-list order, 64-query calls took 0.696 and 1.335 ms (one shared mask)
+  and 0.714 and 1.370 ms (one mask per query) at `itopk_size` 256 and 1024,
+  against 0.691 and 1.253 ms and 0.742 and 1.422 ms in dataset order. That
+  check was one process per mask mode with exact masks, in an earlier
+  session than the results table below, and `itopk_size` 1024 was the
+  largest value run in that order. There is no rule yet for which rows and
+  filters show the slow calls. Routing flagged queries to the scan (module
+  usage above) needs the table in IVF-list order: measure on your rows and
+  filters before raising `itopk_size`.
+- CUDA only; float32 and float16 rows; inner product and squared L2; no
+  cosine; no unfiltered search (an all-ones bitset row expresses it).
+- cuVS may log warning lines of its own.
+- Known upstream inconsistency: the CPU reference of `fused_kmean_ann` reads
+  masks LSB-first, unlike its GPU path and the Bloom ops. The GPU
+  (MSB-first) order is the contract here.
+
+### 7. Benchmark
+
+```bash
+python silvertorch/ops/csrc/tests/cagra_two_hop_bench.py
+```
+
+One process, both engines as torch ops: Bloom masks fed to
+`cagra_two_hop_search` and to `fused_kmean_ann`. Without arguments it makes a
+synthetic clustered table (200,000 x 64), an IVF and a CAGRA graph over the
+same row order. It prints JSON lines with per-stage times (`bloom_ms`,
+`convert_ms`, `cagra_ms`, `scan_ms`), recall against exact filtered search
+under the same masks, and recall and latency per pass-rate bucket, which is
+the data for choosing `scan_below_pass_count`. `--help` lists every option;
+`--engines scan` runs without the cuVS extension.
+
+The synthetic default is the layout in which the slow calls described
+under "Known limits" were seen (rows in IVF-list order, masks made of whole lists): one run
+measured `cagra_ms` 0.69, 0.88 and 14.5 at `itopk_size` 64, 256 and 1024. Do
+not read its `itopk_size` 1024 row as typical; `--labels 256` (one list per
+mask) does not show the jump.
+
+**A dataset on disk.** `--data DIR --filter-set NAME` reads rows, queries
+and filters from a directory (`manifest`, `vectors.f32`,
+`filters/<NAME>/{queries.f32, filters.u32, query_filter.u32}`) instead of
+generating them. The rows are then searched as float16 and the metric is the
+manifest's, unless `--dtype` or `--metric` say otherwise. The masks are the
+exact filters, packed once, and the Bloom stage is reported as not measured;
+`--bloom-period P` builds a Bloom index instead and times its search: the
+feature is the row id modulo `P`, and a query's plan is the OR of the
+residues set in the first `P` bits of its filter. `--graph-raw FILE` loads
+a graph instead of calling `cagra_build`: FILE holds a little-endian uint32
+`(rows, G)` array in dataset row order, `--graph-degree` is `G`, and
+`--graph-offset` is the byte position of the array when FILE has a header
+(a serialized cuVS index, for example; the default is 0). The layout of the
+directory (file names, dtypes, shapes, bit order of the filters and the
+optional truth files) is described at the top of the script.
+
+```bash
+python silvertorch/ops/csrc/tests/cagra_two_hop_bench.py \
+    --data DIR --filter-set NAME --graph-raw FILE --graph-degree 32 \
+    --nlist 8192 --ivf-cache ivf.pt --nprobe 512 --rescore-slack 1.0 \
+    --ids-to-host --reps 3
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `--cagra-order {cluster,original}` | `cluster` for synthetic data, `original` with `--data` | Row order of the CAGRA table, its graph and its masks, and the id space every result is judged in. See below. |
+| `--ivf-cache PATH` | none: k-means runs in the process | Loads the IVF's centroids and row permutation from `PATH` when the file exists and writes them there otherwise, so that several processes scan the same lists. The file records the seed and a checksum of sampled rows; a file written for other rows, another `--seed` or another `--nlist` stops the run. It is read with `torch.load`: use only files you trust. |
+| `--mask-rows-per-call M` | unset: `--mask-sharing` decides (one row per query, or one per batch with `shared`) | `M` mask rows per call: every `batch / M` consecutive queries use the mask of the first of them. `M` must divide `--batch`. |
+| `--rescore-slack S` | unset: no re-score | Scan only: the top `k * (1 + S)` candidates are re-ranked by exact float32 scores, inside `scan_ms`. |
+| `--ids-to-host` | off | The search stage of both engines also copies the result ids to the host. |
+
+**Row order.** The scan needs the rows sorted by IVF list (`cluster`
+order). With `--cagra-order cluster` the CAGRA table, graph and masks use
+that order too: both engines read one mask tensor and return one id space,
+and a `--graph-raw` graph is relabelled. With `--cagra-order original`,
+which is the default with `--data`, the CAGRA table, its graph and its
+masks stay in the dataset's row order, the order a `--graph-raw` graph was
+built in, and results are judged in dataset row ids. The scan keeps its own
+table and masks in cluster order and maps its positions back to dataset rows
+inside `scan_ms`. With Bloom masks there is then one Bloom index per order,
+searched with the same parsed plans. The `masks` record counts the rows on
+which the masks of the two orders differ (`mask_order_mismatch_rows`), and
+the script stops when that is not 0. With `--data`, `--engines cagra` and
+the `original` order no IVF is built.
+
+**Records.** Each line has a `record` field: `setup`, `masks`, `truth`,
+`result` (one per engine and `itopk_size` or probe count) or `skipped`. A
+`result` gives each stage as `<stage>_ms` (median over the timed calls),
+`<stage>_ms_p99`, `<stage>_ms_mean` and `<stage>_ms_per_call` (one value per
+batch; calls differ when their filter plans differ in length), `qps_search`
+(queries over the search stage alone) and `qps_end_to_end` (queries over
+all timed stages of the engine: Bloom search when it is measured, mask
+conversion for the graph search, and the search). `recall` is against exact
+search under the masks the engines received. With a dataset directory there
+can be a second truth, the exact answers under the exact filters: read from
+the filter set's `truth-k<K'>.i64` or `truth-k<K'>-b<batch>.i64` file with
+the smallest `K' >= k` (its first `k` columns are used) when there is one
+and results are in dataset row ids by the manifest's metric, otherwise
+computed when the masks come from a Bloom index. `recall_exact_filter` is the recall
+against it; a result that passes a Bloom mask but fails the exact filter is
+a miss there, and with Bloom masks `failing_exact_filter` counts such
+results. The `truth` record says how far the two truths agree
+(`reference_overlap`; 1 for exact masks).
+
+**Results on 46,499,330 rows.** These figures are one synthetic data set,
+one family of filters, one graph and one GPU model; they are not a general
+comparison of the two engines. The data set, its filters and its graph are
+not distributed, so the table cannot be reproduced from this repository.
+
+Synthetic rows (46,499,330 x 65), a graph of degree 32 that had been built
+with cuVS CAGRA for squared L2 and was read out of a serialized cuVS index
+file with `--graph-raw` and `--graph-offset`, an IVF of 8192 lists, and 256
+queries whose filters pass 0 to 5 % of the rows (median 2.2 %, 3 of them
+empty). The command is the one above plus `--graph-offset` and `--seed 7`,
+with `--k 10 --itopk 256 1024 2048` for the rows with exact masks and
+`--bloom-period 9862 --mask-rows-per-call M --k 10 --itopk 256 1024` for the
+Bloom rows. The IVF lists were not built by these runs: `--ivf-cache` named
+a file that an earlier version of the benchmark had written with the same
+k-means settings (8192 lists, 2,000,000 sampled rows, 12 iterations, seed
+7). That file has no seed or checksum record, so the script took it on its
+shapes alone. With lists that the script builds itself (the command above
+as written, on a new `--ivf-cache` file), one run measured scan recall
+0.9937 at 8.3k q/s, against 0.9885 at 8.2k q/s in the table.
+
+One B200, float16 rows, squared L2,
+batches of 64 queries, `k = 10`, matmul warm-up on, ids copied to the host;
+the first call is excluded, a process times 12 calls (4 batches, 3 passes),
+and each value is the median of three processes. The graph search runs on
+the float16 rows without re-scoring; the scan probes 512 lists and re-ranks
+with float32 scores (`--rescore-slack 1.0`); recall of both is against exact
+search over the float32 rows under the exact filters. `M` is the number of
+mask rows per call (64: one per query). "search" is `qps_search`, "end to
+end" is `qps_end_to_end`.
+
+| Masks | `M` | Engine | `itopk_size` / probes | Recall | q/s | q/s over |
+|---|---|---|---|---|---|---|
+| exact | 64 | two-hop | 256 | 0.8482 | 85.6k | search |
+| exact | 64 | two-hop | 1024 | 0.9806 | 43.3k | search |
+| exact | 64 | two-hop | 2048 | 0.9960 | 37.9k | search |
+| exact | 64 | IVF scan + re-score | 512 | 0.9885 | 8.2k | search |
+| Bloom | 1 | two-hop | 256 | 0.8207 | 13,717 | end to end |
+| Bloom | 1 | two-hop | 1024 | 0.9629 | 12,197 | end to end |
+| Bloom | 1 | IVF scan + re-score | 512 | 0.9754 | 5,556 | end to end |
+| Bloom | 8 | two-hop | 256 | 0.8160 | 1,976 | end to end |
+| Bloom | 8 | two-hop | 1024 | 0.9602 | 1,934 | end to end |
+| Bloom | 8 | IVF scan + re-score | 512 | 0.9812 | 1,625 | end to end |
+| Bloom | 64 | two-hop | 256 | 0.8482 | 257 | end to end |
+| Bloom | 64 | two-hop | 1024 | 0.9806 | 256 | end to end |
+| Bloom | 64 | IVF scan + re-score | 512 | 0.9874 | 250 | end to end |
+
+The rows with exact masks time the search alone: no Bloom search, and the
+mask conversion is outside `qps_search`; with the conversion of the 64 mask
+rows of each call included, the three two-hop rows are 69.6k, 38.8k and
+34.4k q/s. Without the warm-up (`--no-warm`, two-hop engine alone) their
+`qps_search` was 70.7k, 39.0k and 34.8k q/s: at `itopk_size` 256 a call
+takes 0.90 ms instead of 0.73 ms, a difference of the size of the small
+allocation described under "Known limits" (about 150 us against 4.5 us).
+
+The Bloom plan of a query in this set is an OR over the residues of its
+filter (`--bloom-period 9862`). The time of the Bloom search grows with the
+number of mask rows: on average 3.9, 31.5 and 248 ms per call at `M` = 1, 8
+and 64. With one mask row per query (`M` = 64) the Bloom search is more
+than 99 % of the two-hop call and about 97 % of the scan call, and both
+engines end near 250 q/s.
+
+The two-hop end-to-end rows also include the mask conversion
+(`convert_ms`). In these runs, called right after the Bloom search on masks
+of 46,499,330 rows, it took 0.029 ms at `M` = 1, 0.043 to 0.049 ms at `M` =
+8 and 0.17 to 0.18 ms at `M` = 64 (median of the 12 timed calls of a
+process; range over the three processes and both `itopk_size` values):
+under 1 % of the Bloom search plus the graph search at every `M`, and at
+`M` = 64 about a fifth of the graph search at `itopk_size` 256.
+
+### 8. Troubleshooting
+
+**`HAS_CUVS` is `False`.** Read `LOAD_ERROR`. `None` means the extension was
+not built: rebuild with `SILVERTORCH_CUVS_PREFIX` set. Otherwise the
+extension was built but does not load, and `LOAD_ERROR` holds the import
+error of `silvertorch._C_cuvs`. In that state the module raises "the cuVS
+extension was built but cannot be used: ...", and the cuVS tests and
+`test_oss_imports` fail instead of skipping.
+
+**`libcuvs.so: cannot open shared object file`** (in `LOAD_ERROR`). The cuVS
+prefix moved or was removed after the build. The extension records the
+absolute `<prefix>/lib` as its run-time search path: restore the prefix or
+rebuild against the new location.
+
+**`... cuVS needs a multiple of 16 bytes`** or **`embeddings data pointer is
+not 16-byte aligned`.** Pass the table and the queries through
+`silvertorch.ops.cagra_utils.pad_rows_for_cagra`, or use the module builder.
+
+**`filtering_bitset must be int32 ...`.** An int64 SilverTorch mask was
+passed to the search op: convert it with
+`torch.ops.st.filtering_bit_mask_to_bitset` first.
+
+**`Could not run 'st::cagra_two_hop_search' with arguments from the 'CPU'
+backend`.** The cuVS ops have CUDA kernels only: move the tensors to a CUDA
+device.
+
+---
+
 ## Troubleshooting
 
 **`The detected CUDA version (X.Y) mismatches the version that was used to compile PyTorch (A.B)`**
