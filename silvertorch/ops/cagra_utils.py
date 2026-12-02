@@ -5,8 +5,9 @@
 """Pure-torch helpers around the cuVS CAGRA two-hop search ops.
 
 Nothing here needs the C++ extensions. The helpers cover the row padding that
-cuVS requires, the two filter layouts, exact references for tests and
-benchmarks, and result checks.
+cuVS requires, the two filter layouts, a re-rank step on a full-precision
+table that works for the candidates of either engine, an int8 quantizer for
+tests and benchmarks, exact references, and result checks.
 
 Filter layouts (document / row ``i`` of a mask row):
 
@@ -23,11 +24,11 @@ Filter layouts (document / row ``i`` of a mask row):
 
 import math
 import sys
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
-_ITEMSIZE = {torch.float32: 4, torch.float16: 2}
+_ITEMSIZE = {torch.float32: 4, torch.float16: 2, torch.int8: 1}
 
 # cuVS reads dataset rows with 16-byte vector loads.
 _ROW_ALIGNMENT_BYTES = 16
@@ -75,13 +76,16 @@ def cagra_row_width(dim: int, dtype: torch.dtype) -> int:
     """Smallest ``D' >= dim`` with ``D' * itemsize % 16 == 0``.
 
     cuVS needs rows of a multiple of 16 bytes: float32 needs ``D % 4 == 0``,
-    float16 needs ``D % 8 == 0``.
+    float16 needs ``D % 8 == 0`` and int8 needs ``D % 16 == 0`` (65 columns
+    become 68, 72 and 80).
 
     Raises:
-        ValueError: dtype is neither float32 nor float16, or dim < 1.
+        ValueError: dtype is not float32, float16 or int8, or dim < 1.
     """
     if dtype not in _ITEMSIZE:
-        raise ValueError(f"dtype must be torch.float32 or torch.float16 (got {dtype})")
+        raise ValueError(
+            f"dtype must be torch.float32, torch.float16 or torch.int8 (got {dtype})"
+        )
     if dim < 1:
         raise ValueError(f"dim must be positive (got {dim})")
     per_row = _ROW_ALIGNMENT_BYTES // _ITEMSIZE[dtype]
@@ -91,9 +95,10 @@ def cagra_row_width(dim: int, dtype: torch.dtype) -> int:
 def pad_rows_for_cagra(x: torch.Tensor) -> torch.Tensor:
     """Make a table (or a batch of queries) acceptable to the CAGRA ops.
 
-    ``(R, D)`` float32 / float16 becomes ``(R, cagra_row_width(D, x.dtype))``
-    with zero columns appended: contiguous, same dtype and device. Zero columns
-    change neither the inner product nor the L2 distance.
+    ``(R, D)`` float32 / float16 / int8 becomes
+    ``(R, cagra_row_width(D, x.dtype))`` with zero columns appended:
+    contiguous, same dtype and device. Zero columns change neither the inner
+    product nor the L2 distance.
 
     When the width is already aligned the result is ``x.contiguous()`` (no
     copy for a contiguous input), except that a tensor whose data pointer is
@@ -112,6 +117,182 @@ def pad_rows_for_cagra(x: torch.Tensor) -> torch.Tensor:
     out = torch.zeros((x.size(0), width), dtype=x.dtype, device=x.device)
     out[:, : x.size(1)] = x
     return out
+
+
+# ---------------------------------------------------------------------------
+# int8 rows and the re-rank step
+# ---------------------------------------------------------------------------
+
+
+def quantize_to_int8(
+    x: torch.Tensor, scale: Optional[float] = None, chunk_rows: int = 1 << 20
+) -> Tuple[torch.Tensor, float]:
+    """Benchmark and test aid: float rows -> int8 rows with one global scale.
+
+    ``q = round(x * scale)`` clamped to ``[-127, 127]``. Without ``scale`` it
+    is ``127 / max|x|`` over the whole tensor, so nothing is clamped. This is
+    NOT the quantizer of any production system: the repository does not
+    contain one, and this function only exists so that tests and the
+    benchmark can make int8 tables from float ones in a stated way.
+
+    With one scale for every row, the dot products and squared L2 distances of
+    the int8 rows order rows as those of ``round(x * scale) / scale`` do. For
+    ``"inner_product"`` the queries may be quantized with a scale of their own
+    (a per-query factor does not change that query's ranking); for ``"l2"``
+    rows and queries must share one scale: pass the returned scale of the rows
+    when quantizing the queries.
+
+    Args:
+        x: ``(R, D)`` floating-point tensor.
+        scale: positive multiplier, or None to derive it from ``x``.
+        chunk_rows: rows converted at a time, to bound temporary memory.
+
+    Returns:
+        ``(q, scale)``: int8 ``(R, D)`` on the device of ``x``, and the scale
+        used. ``q / scale`` approximates ``x``.
+
+    Raises:
+        ValueError: ``x`` is not a 2-D floating-point tensor, ``scale`` is not
+            positive and finite, or no scale can be derived (``x`` is empty,
+            all zero or not finite).
+    """
+    if x.dim() != 2 or not x.is_floating_point():
+        raise ValueError(
+            f"expected a 2-D floating-point tensor (got {x.dtype}, shape {tuple(x.shape)})"
+        )
+    if chunk_rows < 1:
+        raise ValueError(f"chunk_rows must be positive (got {chunk_rows})")
+    if scale is None:
+        if x.numel() > 0:
+            # aminmax makes no copy of the table.
+            low, high = torch.aminmax(x)
+            peak = max(abs(float(low)), abs(float(high)))
+        else:
+            peak = 0.0
+        if not (0.0 < peak < float("inf")):
+            raise ValueError(
+                "cannot derive a scale: x is empty, all zero or not finite; pass scale"
+            )
+        scale = 127.0 / peak
+    scale = float(scale)
+    if not (0.0 < scale < float("inf")):
+        raise ValueError(f"scale must be positive and finite (got {scale})")
+    out = torch.empty(tuple(x.shape), dtype=torch.int8, device=x.device)
+    for r0 in range(0, x.size(0), chunk_rows):
+        block = x[r0 : r0 + chunk_rows].to(torch.float32) * scale
+        out[r0 : r0 + chunk_rows] = block.round_().clamp_(-127.0, 127.0).to(torch.int8)
+    return out, scale
+
+
+def rerank_candidates(
+    embeddings: torch.Tensor,
+    queries: torch.Tensor,
+    candidates: torch.Tensor,
+    k: int,
+    metric: str,
+    invalid_index_value: int = -1,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Re-rank candidate rows by float32 scores of a full-precision table.
+
+    A separate step after a search on a compressed table (int8 or float16
+    rows): it works on the candidate ids of either engine, the top ``C`` of a
+    ``fused_kmean_ann`` scan or the ``C`` results of ``cagra_two_hop_search``.
+    The candidates are taken as given: a row that is not among them cannot be
+    returned, and no filter is applied here.
+
+    Args:
+        embeddings: ``(N, D)`` float32 or float16 table, in the row order the
+            candidate ids refer to. Scores are computed in float32.
+        queries: ``(B, D)`` floating-point queries, unquantized.
+        candidates: integer ``(B, C)`` row positions. A slot that equals
+            ``invalid_index_value`` or lies outside ``[0, N)`` is skipped,
+            wherever it is in the row (the scan output has holes). An id that
+            occurs more than once in a row is scored once.
+        k: results per query. ``k > C`` is allowed.
+        metric: ``"inner_product"`` or ``"l2"``.
+        invalid_index_value: the fill of unfilled result slots.
+
+    Returns:
+        ``(scores, indices)``: float32 ``(B, k)`` and int64 ``(B, k)`` on the
+        device of ``embeddings``, best first, with the sign convention of
+        ``cagra_two_hop_search`` and ``exact_filtered_topk``: dot products
+        descending, squared L2 distances ascending. When a row has fewer than
+        k distinct valid candidates, the filled slots form a prefix and the
+        rest hold ``invalid_index_value`` and score ``-inf`` (inner product)
+        or ``+inf`` (l2).
+    """
+    inner_product = _is_inner_product(metric)
+    if embeddings.dim() != 2 or embeddings.dtype not in (torch.float32, torch.float16):
+        raise ValueError(
+            "embeddings must be a 2-D float32 or float16 tensor "
+            f"(got {embeddings.dtype}, shape {tuple(embeddings.shape)})"
+        )
+    if (
+        queries.dim() != 2
+        or not queries.is_floating_point()
+        or queries.size(1) != embeddings.size(1)
+    ):
+        raise ValueError(
+            f"queries must be floating point of shape (B, {embeddings.size(1)}) "
+            f"(got {queries.dtype}, shape {tuple(queries.shape)})"
+        )
+    if (
+        candidates.dim() != 2
+        or candidates.is_floating_point()
+        or candidates.dtype == torch.bool
+        or candidates.size(0) != queries.size(0)
+    ):
+        raise ValueError(
+            f"candidates must be integer of shape ({queries.size(0)}, C) "
+            f"(got {candidates.dtype}, shape {tuple(candidates.shape)})"
+        )
+    if k < 1:
+        raise ValueError(f"k must be positive (got {k})")
+    device = embeddings.device
+    n, dim = embeddings.shape
+    b, c = candidates.shape
+    fill = float("-inf") if inner_product else float("inf")
+    scores = torch.full((b, k), fill, dtype=torch.float32, device=device)
+    indices = torch.full((b, k), invalid_index_value, dtype=torch.int64, device=device)
+    if b == 0 or c == 0 or n == 0:
+        return scores, indices
+
+    kept = min(k, c)
+    chunk = max(1, _SCORE_BLOCK_ELEMENTS // max(1, c * dim))
+    for q0 in range(0, b, chunk):
+        q1 = min(b, q0 + chunk)
+        ids = candidates[q0:q1].to(device=device, dtype=torch.int64)
+        valid = (ids >= 0) & (ids < n) & (ids != invalid_index_value)
+        # Occurrences of an id after its first: equal neighbours in sorted
+        # order, mapped back to their slots.
+        keys = ids.masked_fill(~valid, -1)
+        ordered, order = keys.sort(dim=1, stable=True)
+        repeated = torch.zeros_like(valid)
+        repeated[:, 1:] = ordered[:, 1:] == ordered[:, :-1]
+        valid &= ~torch.zeros_like(valid).scatter_(1, order, repeated)
+
+        rows = embeddings[ids.clamp(min=0, max=n - 1)].to(torch.float32)
+        q = queries[q0:q1].to(device=device, dtype=torch.float32).unsqueeze(1)
+        if inner_product:
+            s = (rows * q).sum(dim=-1)
+        else:
+            s = ((rows - q) ** 2).sum(dim=-1)
+        s = s.masked_fill(~valid, fill)
+        top_scores, pos = torch.topk(s, kept, dim=1, largest=inner_product)
+        top_ids = torch.gather(ids, 1, pos)
+        top_valid = torch.gather(valid, 1, pos)
+        # Keyed on validity, not on the score: a valid row may itself score
+        # the fill value (non-finite table values) and tie with the skipped
+        # slots, so the valid rows that topk kept are moved to the front,
+        # keeping their order. Rows with non-finite scores are otherwise not
+        # handled: a NaN score has no defined place in the order.
+        front = (~top_valid).to(torch.uint8).sort(dim=1, stable=True).indices
+        top_scores = torch.gather(top_scores, 1, front)
+        top_ids = torch.gather(top_ids, 1, front)
+        top_valid = torch.gather(top_valid, 1, front)
+        scores[q0:q1, :kept] = top_scores.masked_fill(~top_valid, fill)
+        indices[q0:q1, :kept] = top_ids.masked_fill(~top_valid, invalid_index_value)
+    return scores, indices
 
 
 # ---------------------------------------------------------------------------

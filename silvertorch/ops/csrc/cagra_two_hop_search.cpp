@@ -24,17 +24,22 @@ TORCH_LIBRARY_FRAGMENT(st, m) {
   // so the table, the graph and the masks must share one row order.
   //
   // Args:
-  //   embeddings: 2-D float32 or float16 tensor of shape (N, D), contiguous,
-  //     on a CUDA device, 1 <= N < 2^31. A row must be a multiple of 16 bytes
-  //     (float32: D % 4 == 0, float16: D % 8 == 0) and the data pointer must
-  //     be 16-byte aligned; cuVS reads rows with 16-byte vector loads.
-  //     Zero-pad with silvertorch.ops.cagra_utils.pad_rows_for_cagra (zero
-  //     columns change neither metric).
+  //   embeddings: 2-D float32, float16 or int8 tensor of shape (N, D),
+  //     contiguous, on a CUDA device, 1 <= N < 2^31. A row must be a multiple
+  //     of 16 bytes (float32: D % 4 == 0, float16: D % 8 == 0, int8:
+  //     D % 16 == 0) and the data pointer must be 16-byte aligned; cuVS reads
+  //     rows with 16-byte vector loads. Zero-pad with
+  //     silvertorch.ops.cagra_utils.pad_rows_for_cagra (zero columns change
+  //     neither metric). int8 rows are searched as the integers they hold:
+  //     the op knows no scale, divisor or offset (fused_kmean_ann's
+  //     divisor_for_int8 and per_embedding_scale have no counterpart here).
   //   graph: 2-D int32 tensor of shape (N, G), contiguous, 1 <= G <= 224.
   //     Row i lists the neighbours of row i as row positions in [0, N). From
   //     cagra_build or any other source. Values are not range-checked here.
   //   queries: 2-D tensor of shape (B, D), contiguous, same dtype as
-  //     embeddings. B == 0 returns empty (0, k) outputs. Two limits come from
+  //     embeddings: an int8 table takes int8 queries, quantized by the caller
+  //     the way the rows were (float queries are rejected, not cast).
+  //     B == 0 returns empty (0, k) outputs. Two limits come from
   //     32-bit positions inside cuVS: B * k < 2^32, and
   //     max(search_width, ceil(itopk_size / 32)) * min(B, 65535) <= 2^27.
   //   k: int. Results per query,
@@ -64,9 +69,14 @@ TORCH_LIBRARY_FRAGMENT(st, m) {
   //
   // Returns:
   //   A tuple of two tensors of shape (B, k), in the order of fused_kmean_ann:
-  //     scores: float32 for both embedding dtypes. "inner_product": dot
+  //     scores: float32 for every embedding dtype. "inner_product": dot
   //       products, descending. "l2": squared L2 distances, ascending.
   //       Unfilled slots hold -FLT_MAX (inner product) or +FLT_MAX (l2).
+  //       For int8 rows the scores are in raw integer units (the dot product
+  //       or squared distance of the int8 values, as float32): to get scores
+  //       of the unquantized vectors, re-rank the returned rows on a
+  //       full-precision table (silvertorch.ops.cagra_utils.rerank_candidates)
+  //       or divide by the caller's scales.
   //     indices: int32 row positions, best first, no duplicates. When fewer
   //       than k rows are found the filled slots form a prefix and the rest
   //       hold invalid_index_value.
@@ -107,8 +117,9 @@ TORCH_LIBRARY_FRAGMENT(st, m) {
   // Construction parameters beyond the two degrees are cuVS defaults.
   //
   // Args:
-  //   embeddings: as for cagra_two_hop_search (float32 or float16, (N, D),
-  //     contiguous, CUDA, 16-byte rows, 16-byte aligned pointer), N >= 2.
+  //   embeddings: as for cagra_two_hop_search (float32, float16 or int8,
+  //     (N, D), contiguous, CUDA, 16-byte rows, 16-byte aligned pointer),
+  //     N >= 2. For int8 rows the graph is built on the integer values.
   //     Rows must be in the order of the masks that will filter the search.
   //   metric: "inner_product" or "l2".
   //   graph_degree: int (default 64), in [1, 224]. Width of the result.

@@ -26,6 +26,7 @@
 #include <cuda/version>
 #endif
 
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -128,7 +129,8 @@ int run_on_device(int32_t device, F&& f)
 void check_common(int32_t dtype, int32_t metric, int32_t reserved)
 {
   if (reserved != 0) { throw std::invalid_argument("args->reserved must be 0"); }
-  if (dtype != ST_CUVS_DTYPE_FLOAT32 && dtype != ST_CUVS_DTYPE_FLOAT16) {
+  if (dtype != ST_CUVS_DTYPE_FLOAT32 && dtype != ST_CUVS_DTYPE_FLOAT16 &&
+      dtype != ST_CUVS_DTYPE_INT8) {
     throw std::invalid_argument("args->dtype is not an ST_CUVS_DTYPE_* value");
   }
   if (metric != ST_CUVS_METRIC_INNER_PRODUCT && metric != ST_CUVS_METRIC_L2) {
@@ -143,7 +145,7 @@ cuvs::distance::DistanceType to_distance_type(int32_t metric)
 }
 
 // Non-owning view of the caller's rows. cuVS throws unless the row width in bytes is a multiple
-// of 16 (float32: dim % 4 == 0, float16: dim % 8 == 0). Nothing is copied.
+// of 16 (float32: dim % 4 == 0, float16: dim % 8 == 0, int8: dim % 16 == 0). Nothing is copied.
 template <typename T>
 auto padded_view(raft::device_resources& res, const void* dataset, int64_t n_rows, int64_t dim)
 {
@@ -289,10 +291,10 @@ int st_cuvs_cagra_two_hop_search(const st_cuvs_search_args* args, char* err, siz
       throw std::invalid_argument("n_queries * k must be below 2^32");
     }
     return run_on_device(a.device, [&](raft::device_resources& res) {
-      if (a.dtype == ST_CUVS_DTYPE_FLOAT16) {
-        search_impl<half>(res, a);
-      } else {
-        search_impl<float>(res, a);
+      switch (a.dtype) {
+        case ST_CUVS_DTYPE_FLOAT16: search_impl<half>(res, a); break;
+        case ST_CUVS_DTYPE_INT8: search_impl<int8_t>(res, a); break;
+        default: search_impl<float>(res, a); break;
       }
     });
   });
@@ -315,10 +317,10 @@ int st_cuvs_cagra_build(const st_cuvs_build_args* args, char* err, size_t err_le
       throw std::invalid_argument("n_rows must not exceed 2^31 - 1");
     }
     return run_on_device(a.device, [&](raft::device_resources& res) {
-      if (a.dtype == ST_CUVS_DTYPE_FLOAT16) {
-        build_impl<half>(res, a);
-      } else {
-        build_impl<float>(res, a);
+      switch (a.dtype) {
+        case ST_CUVS_DTYPE_FLOAT16: build_impl<half>(res, a); break;
+        case ST_CUVS_DTYPE_INT8: build_impl<int8_t>(res, a); break;
+        default: build_impl<float>(res, a); break;
       }
     });
   });

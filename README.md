@@ -345,7 +345,7 @@ This section describes an experimental addition that exists only in the fork
 [chenqin/silvertorch](https://github.com/chenqin/silvertorch). It is not part
 of `meta-recsys/silvertorch` or of the `silvertorch` package on PyPI, and the
 contacts at the top of this file do not maintain it. To use it, clone the
-`cuvs-two-hop` branch of the fork and build from that checkout, with the
+fork and build from that checkout, with the
 commands of "Build switch" below. The `git clone` command under
 "Installation" above fetches the upstream repository, which does not contain
 these files, and neither does `pip install silvertorch`. Questions about it
@@ -366,19 +366,25 @@ neighbours. Every query of a batch can have its own mask.
 | `torch.ops.st.filtering_bit_mask_to_bitset` | always (`silvertorch._C`) | CPU, CUDA | converts SilverTorch masks to cuVS bitsets and counts the passing rows |
 | `torch.ops.st.cagra_build` | optional (`silvertorch._C_cuvs`) | CUDA | builds a CAGRA graph over an embedding table |
 | `torch.ops.st.cagra_two_hop_search` | optional (`silvertorch._C_cuvs`) | CUDA | filtered graph search |
-| `CagraTwoHopSearchModule`, `CagraTwoHopSearchModuleBuilder` | always (`silvertorch.modules`) | CUDA to run | `nn.Module` wrapper: padding, mask conversion, search, routing hint |
-| `silvertorch.ops.cagra_utils` | always, pure torch | any | `pad_rows_for_cagra`, mask packing helpers, exact reference search |
+| `CagraTwoHopSearchModule`, `CagraTwoHopSearchModuleBuilder` | always (`silvertorch.modules`) | CUDA to run | `nn.Module` wrapper: padding, mask conversion, search, routing hint, optional re-rank |
+| `silvertorch.ops.cagra_utils` | always, pure torch | any | `pad_rows_for_cagra`, mask packing helpers, exact reference search, `rerank_candidates` (re-rank on a full-precision table), `quantize_to_int8` (test and benchmark aid) |
 
 There is no index object. The index is two plain tensors that you pass on
 every call: the embedding table `(N, D)` and the graph, int32 `(N, G)`. Save
 and load them with `torch.save` / `torch.load`.
+
+The table can be float32, float16 or int8. int8 rows are searched as the
+integers they are, with int8 queries; a re-rank of the returned rows on a
+full-precision table is a separate, optional step in plain torch
+(`cagra_utils.rerank_candidates`), usable after either engine. See "int8
+rows and re-rank" under "Contracts".
 
 ### 2. Build switch
 
 After steps 2.1 to 2.3 of "Installation" above (`CUDA_HOME`, torch, ninja):
 
 ```bash
-git clone --branch cuvs-two-hop --recurse-submodules \
+git clone --recurse-submodules \
     https://github.com/chenqin/silvertorch.git
 cd silvertorch
 # 10.0 is the architecture of the GPUs this was tested on (B200): put your own.
@@ -582,6 +588,53 @@ wheels installed, whose CMake packages cuVS would add to its search path;
 other GPU models and architectures; more than two devices; and the other
 rows of the tested matrix above.
 
+**int8 rows and the re-rank step** were added after the runs above and
+tested separately, on the same GPU configuration, in two new trees (copies
+of the sources without git metadata):
+
+- Without the switch, in a container without network access: the build and
+  the suite on one device (134 passed, 26 skipped).
+- With the switch (`MAX_JOBS=48`): `setup.py` built cuVS from the submodule
+  sources again (all 5288 steps) and both extensions. After the last source
+  edits (comments and the wrapping of one message in the C++ files, tests)
+  both extensions were built again, this time without network access and
+  with that cuVS build reused, and the suite was run on one device (159
+  passed, 1 skipped, which needs two devices) and on two (160 passed).
+  Every test that passed before is among them. Before those last edits the
+  seven tests that search int8 rows or re-rank had been run ten more times
+  in a row and passed each time; that loop was not repeated.
+- The self-test, built with its two commands against that build, which
+  now also covers int8 for both metrics: at `dim` 64 and 80 (int8 scores
+  equal to the integer sums), and at `dim` 72, where it skips int8 and
+  says so.
+- What the tests cover: int8 graph build and search for both metrics on
+  200,000 x 64 rows and on 20,000 x 65 rows padded to 80 (results pass
+  their filter, are unique, unfilled slots last, scores equal to the exact
+  integer sums); one mask per query; a graph built on the float rows
+  searched with the int8 rows; 65 and 72 int8 columns, uint8 rows and
+  mixed row and query types rejected; the re-rank helper against exact
+  search restricted to the candidates, with holes, duplicates and
+  out-of-range ids among them (CPU, every build); and the module with an
+  int8 table and a re-rank table.
+- Recall seen on the test fixture (200,000 x 64 synthetic clustered rows
+  quantized with one global scale, one mask passing 2 %, `k = 10`,
+  `itopk_size = 256`, five graph builds per metric, one process): the int8
+  search against exact search on the int8 rows, 1.0 for both metrics with
+  a graph built on the int8 rows; 1.0 (squared L2) and 0.9984 (inner
+  product) with the graph built on the float rows. Against exact search on
+  the float rows the int8 results reach 0.9891 (0.9875 for inner product
+  with the float-built graph); an exact search on the int8 rows reaches
+  0.9891 there, so that loss is the quantization. 20 int8 candidates
+  re-ranked on the float rows: 1.0. These are values of one easy synthetic
+  table; they say that the int8 path works, not what recall or speed it has
+  on other data.
+- The benchmark with int8 rows and the re-rank helper was run afterwards;
+  see "int8 rows and re-rank" under "Benchmark".
+- Not run: int8 tables wider than 80 columns, a table quantized with a
+  scale per row, the two README blocks under "int8 table and re-rank" as
+  written, and the pip installs and rebuild checks of the list above with
+  this revision.
+
 Verify:
 
 ```python
@@ -748,6 +801,54 @@ needs at least as many queries as mask rows. The scan returns dot products;
 for an `"l2"` module, convert them before mixing them with the squared L2
 distances of the graph search.
 
+**int8 table and re-rank.** The search runs on int8 rows and returns more
+rows than needed; a second step re-scores them on the float rows. Continuing
+from the ops example (`embeddings`, `queries`, `bitset`):
+
+```python
+from silvertorch.ops.cagra_utils import (
+    pad_rows_for_cagra, quantize_to_int8, rerank_candidates,
+)
+
+# A test and benchmark aid, not a production quantizer: one global scale,
+# q = round(x * scale) clamped to [-127, 127].
+int8_rows, scale = quantize_to_int8(embeddings)
+int8_queries, _ = quantize_to_int8(queries, scale=scale)   # the rows' scale
+int8_rows = pad_rows_for_cagra(int8_rows)         # int8 needs D % 16 == 0
+int8_queries = pad_rows_for_cagra(int8_queries)
+
+int8_graph = torch.ops.st.cagra_build(int8_rows, "inner_product")
+CANDIDATES = 2 * TOP_K                            # your choice; no default
+_, candidates = torch.ops.st.cagra_two_hop_search(
+    int8_rows, int8_graph, int8_queries, CANDIDATES, "inner_product", bitset,
+    itopk_size=256,
+)
+# float32 scores of the float rows, best TOP_K of the candidates.
+# scores float32 (B, TOP_K), indices int64 (B, TOP_K).
+scores, indices = rerank_candidates(
+    embeddings, queries, candidates, TOP_K, "inner_product"
+)
+```
+
+The module does the same when it is given a re-rank table:
+
+```python
+module = (
+    CagraTwoHopSearchModuleBuilder("inner_product")
+    .set_embeddings(int8_rows)                    # padded to 16-byte rows if needed
+    .set_rerank(embeddings, candidates=CANDIDATES)
+    .set_search_params(itopk_size=256)
+    .set_device(device)
+    .build()
+)
+scores, indices, use_scan = module(
+    int8_queries, TOP_K, mask, rerank_queries=queries
+)
+```
+
+Both blocks were run as written, after the ops and module examples above, on
+one B200: every query's result equalled the exact filtered top 10.
+
 ### 5. Contracts
 
 **Masks.** Two layouts exist, and the two engines read different ones:
@@ -777,10 +878,12 @@ distances of the graph search.
 
 **Rows.**
 
-- `embeddings` and `queries` are float32 or float16, contiguous, of the same
-  dtype and width, on one CUDA device. `1 <= N < 2^31`.
+- `embeddings` and `queries` are float32, float16 or int8, contiguous, of
+  the same dtype and width, on one CUDA device. `1 <= N < 2^31`. Nothing is
+  cast: float queries with an int8 table are rejected.
 - Row bytes must be a multiple of 16: `D % 4 == 0` for float32, `D % 8 == 0`
-  for float16. Other widths are rejected, not padded. Zero-pad rows and
+  for float16, `D % 16 == 0` for int8 (65 columns become 68, 72 and 80).
+  Other widths are rejected, not padded. Zero-pad rows and
   queries with `silvertorch.ops.cagra_utils.pad_rows_for_cagra`; zero columns
   change neither metric.
 - The data pointer of `embeddings` must be 16-byte aligned. A table that
@@ -789,6 +892,61 @@ distances of the graph search.
   builder do both the padding and the clone.
 - The ops borrow the tensors for one call and keep nothing.
 
+**int8 rows and re-rank.**
+
+- `cagra_build` and `cagra_two_hop_search` accept int8 rows (signed; uint8
+  is rejected) for both metrics. The values are used as they are: the ops
+  know no scale, divisor or offset. `fused_kmean_ann`'s `divisor_for_int8`
+  and `per_embedding_scale` have no counterpart here.
+- Scores for int8 rows are float32 in raw integer units: the dot product of
+  the int8 values (descending) or their squared L2 distance (ascending). A
+  float32 holds integers exactly up to 2^24; a sum can exceed that above
+  roughly 258 columns for squared L2 and 1024 for the dot product, and then
+  the returned score is rounded. The widths tested here are 64 and 80,
+  where the scores equalled the integer sums.
+- The ranking is that of the int8 values. With one scale for all rows it is
+  the ranking of the rounded vectors. If rows were quantized with a scale
+  per row, the walk compares raw sums and does not apply the scales:
+  such a table gives another order here than under the scan with
+  `per_embedding_scale`. A re-rank on full-precision rows restores the
+  order only among the rows that were returned.
+- `fused_kmean_ann` ranks int8 rows by dot product only. The graph search
+  also offers squared L2 on int8 rows; pick the metric the graph was built
+  for.
+- Queries must be int8 and quantized by the caller. For `"l2"` use the
+  scale of the rows; for `"inner_product"` any positive scale per query
+  gives the same ranking.
+- The graph is row positions only. A graph built on float rows can be
+  searched with the int8 rows of the same table in the same order, and the
+  other way round (the tests do the first).
+- `cagra_utils.rerank_candidates(embeddings, queries, candidates, k,
+  metric)` is the re-rank step: plain torch, any device, not part of the
+  search op. `embeddings` is the full-precision table (float32 or float16)
+  in the row order of the ids, `queries` are the float queries, `candidates`
+  is an integer `(B, C)` tensor from either engine: the `C` results of
+  `cagra_two_hop_search`, or the ids of the top `C` scores of a
+  `fused_kmean_ann` scan. Slots holding `invalid_index_value` or an id
+  outside `[0, N)` are skipped wherever they are, and an id that occurs
+  twice in a row is scored once. It returns float32 scores and int64 ids
+  `(B, k)`, best first by float32 scores of that table (dot product
+  descending, squared L2 ascending); unfilled slots come last with
+  `invalid_index_value` and `-inf` / `+inf`. It applies no filter: the
+  candidates already passed it.
+- For the graph search the candidate count `C` is the op's `k`, so it has
+  the same bounds, `32 * max(search_width, ceil(itopk_size / 32))` and 1024.
+- The module re-ranks when it has a re-rank table
+  (`CagraTwoHopSearchModuleBuilder.set_rerank(table, candidates=C)` or
+  `module.set_rerank_embeddings`). It then searches for `max(k, C)` rows and
+  returns the best `k` in the op's output contract (int32 ids, `-FLT_MAX` /
+  `+FLT_MAX` in unfilled slots). The table is a third buffer,
+  `rerank_embeddings`, that exists only when set; it is not padded. With an
+  int8 search table, pass the float queries as `rerank_queries`.
+- `cagra_utils.quantize_to_int8` exists for the tests and the benchmark. It
+  is not taken from any production system; this repository does not contain
+  a quantizer, a production divisor or scale, a production candidate count,
+  or any code that re-ranks scan results (no module calls
+  `fused_kmean_ann`). Those are choices of the caller.
+
 **Output**, next to `fused_kmean_ann`:
 
 | | `fused_kmean_ann` | `cagra_two_hop_search` |
@@ -796,7 +954,7 @@ distances of the graph search.
 | Shape | `(B, max_tensor_size_per_row rounded up to 32)` | `(B, k)` |
 | `indices` | int32 row positions, pad `invalid_index_value` | same |
 | `scores` dtype | embedding dtype (int32 for int8) | float32 always |
-| `scores` meaning | dot product | `"inner_product"`: dot product, descending. `"l2"`: squared L2 distance, ascending |
+| `scores` meaning | dot product (int8: the integer sum, or float16 after `divisor_for_int8` / `per_embedding_scale`) | `"inner_product"`: dot product, descending. `"l2"`: squared L2 distance, ascending. int8 rows: the integer sum as float32, unscaled |
 | Order in a row | unsorted, holes on GPU | best first; filled slots form a prefix |
 | Unfilled slot | `invalid_index_value`, dtype minimum | `invalid_index_value`; score `-FLT_MAX` (inner product) or `+FLT_MAX` (l2) |
 | Exactness | exact over probed clusters | approximate; varies run to run (about ±0.005 recall in the runs here) |
@@ -817,6 +975,10 @@ other stream must be complete before the call, as for any torch op.
 - `1 <= k <= 32 * max(search_width, ceil(itopk_size / 32))`. Raise
   `itopk_size` for a larger `k`. `search_width` acts only through this
   maximum: it has no effect below `ceil(itopk_size / 32)`.
+- `k <= 1024` as well, whatever `itopk_size` is: the last merge step of this
+  cuVS search mode has no kernel for more, and a larger `k` fails with a cuVS
+  error ("topk must be lower than or equal to 1024"). The op does not check
+  this itself. The limit also applies to a candidate count for a re-rank.
 - A call must satisfy `B * k < 2^32` and
   `max(search_width, ceil(itopk_size / 32)) * min(B, 65535) <= 2^27`. cuVS
   computes positions in 32 bits beyond that, so the op rejects such a call:
@@ -881,8 +1043,17 @@ same commits); see "What was tested".
   filters show the slow calls. Routing flagged queries to the scan (module
   usage above) needs the table in IVF-list order: measure on your rows and
   filters before raising `itopk_size`.
-- CUDA only; float32 and float16 rows; inner product and squared L2; no
-  cosine; no unfiltered search (an all-ones bitset row expresses it).
+- CUDA only; float32, float16 and int8 rows (no uint8); inner product and
+  squared L2; no cosine; no unfiltered search (an all-ones bitset row
+  expresses it).
+- int8: what was run is the test suite, the self-test (200,000 x 64 and
+  20,000 x 65 synthetic rows quantized with one global scale; see "What was
+  tested") and the benchmark on one synthetic table ("int8 rows and
+  re-rank" under "Benchmark"). On that table the int8 ranking alone stops
+  near recall 0.92 for both engines, whatever `itopk_size` or probe count;
+  a re-rank on float rows is needed to go beyond it. Recall of an int8 walk
+  on a table quantized from real embeddings, with or without re-rank, was
+  not measured, and neither was any quantizer other than one global scale.
 - cuVS may log warning lines of its own.
 - Known upstream inconsistency: the CPU reference of `fused_kmean_ann` reads
   masks LSB-first, unlike its GPU path and the Bloom ops. The GPU
@@ -903,10 +1074,12 @@ under the same masks, and recall and latency per pass-rate bucket, which is
 the data for choosing `scan_below_pass_count`. `--help` lists every option;
 `--engines scan` runs without the cuVS extension.
 
-All figures of this section were measured with the earlier revision of this
-branch, in which the same cuVS commit with the same dependency commits was
-built by hand outside `setup.py`. None was measured again with a cuVS that
-`setup.py` built.
+All figures of this section, except those under "int8 rows and re-rank" at
+its end, were measured with the earlier revision of this branch, in which
+the same cuVS commit with the same dependency commits was built by hand
+outside `setup.py`. Of those, only the four rows with exact masks of the
+results table were measured again with a cuVS that `setup.py` built (see
+"int8 rows and re-rank").
 
 The synthetic default is the layout in which the slow calls described
 under "Known limits" were seen (rows in IVF-list order, masks made of whole lists): one run
@@ -1026,6 +1199,12 @@ end" is `qps_end_to_end`.
 | Bloom | 64 | two-hop | 1024 | 0.9806 | 256 | end to end |
 | Bloom | 64 | IVF scan + re-score | 512 | 0.9874 | 250 | end to end |
 
+Do not read the ratio of two-hop to scan in this table as a ratio of the two
+searches. The scan op returns every score it computed, and the benchmark
+picks the candidates from them with `torch.topk`, which takes most of the
+scan's time. "int8 rows and re-rank" below compares the engines at matched
+recall and gives the scan's time without that step too.
+
 The rows with exact masks time the search alone: no Bloom search, and the
 mask conversion is outside `qps_search`; with the conversion of the 64 mask
 rows of each call included, the three two-hop rows are 69.6k, 38.8k and
@@ -1048,6 +1227,116 @@ of 46,499,330 rows, it took 0.029 ms at `M` = 1, 0.043 to 0.049 ms at `M` =
 process; range over the three processes and both `itopk_size` values):
 under 1 % of the Bloom search plus the graph search at every `M`, and at
 `M` = 64 about a fifth of the graph search at `itopk_size` 256.
+
+**int8 rows and re-rank.** The figures above compare a float16 graph search
+without re-ranking with a float32 re-scored scan. The runs of this
+subsection put both engines on int8 rows with the same re-rank step. They
+were made later, on the same GPU model, table, filter set and IVF file,
+with the cuVS that `setup.py` built:
+
+```bash
+python silvertorch/ops/csrc/tests/cagra_two_hop_bench.py \
+    --data <dir> --filter-set <name> --dtype int8 --metric <metric> \
+    --rerank-candidates 10 20 --itopk 1024 2048 --nprobe 384 1024 \
+    --graph-raw <file> --graph-offset <bytes> --graph-degree 32 \
+    --nlist 8192 --ids-to-host --reps 3      # and --scan-divisor 64
+```
+
+The four rows with exact masks of the table above were run again from this
+tree first and came out as before (two-hop 0.850, 0.981 and 0.996 at 85.2k,
+43.6k and 37.6k q/s; scan 0.989 at 8.2k q/s).
+
+What the script does with `--dtype int8` is a set of choices of the
+benchmark, none of them taken from a production system (this repository
+contains no quantizer, divisor, candidate count or re-rank of scan results):
+
+- Rows are `round(x * scale)` clamped to `[-127, 127]` with one global scale
+  (`127 / max|x|`, 200.8 on this table; no value was clipped). The graph
+  search gets them padded to 80 columns, the scan to 96. Queries are int8
+  as well.
+- `fused_kmean_ann` ranks int8 rows by dot product only. The rows of this
+  table have unit norm, so the dot-product order and the L2 order of the
+  float rows are the same (the two exact truths agree on every query); on
+  other rows they are not, and a dot-product scan is then not an L2 search.
+- The existing graph (built on the float16 rows by squared L2) is searched
+  with the int8 rows. On the first 2,000,000 rows, graphs built on the int8
+  rows gave the same recall within the spread of three builds.
+- `--rerank-candidates C`: the graph search is called with `k = C`, the scan
+  keeps its top `C` by scan score, and `cagra_utils.rerank_candidates`
+  re-ranks them to `k = 10` on the float32 rows, the same call for both
+  engines, as its own timed stage. Recall is against exact filtered search
+  on the float32 rows.
+- `--scan-divisor 64` makes the scan return float16 scores; without it the
+  scores are exact int32 sums, over which `torch.topk` is slower.
+- `--metric` decides how the graph search compares int8 rows (dot product or
+  squared L2), which centroids the scan probes (largest dot product or
+  nearest by L2) and the metric of the re-rank and of the truth; the scan
+  ranks by int8 dot product either way. The two-hop column below is from
+  the `inner_product` runs and the scan columns from the `l2` runs, the
+  better configuration of each scan. The graph search by int8 squared L2
+  reached the same recall after the re-rank (0.981 and 0.997 at
+  `itopk_size` 1024 and 2048) at the same speed within the spread; the
+  scan with the dot-product probe needed more lists (0.977 at 512, 0.987
+  at 768, 0.992 at 1024).
+
+Medians of three processes, batches of 64 queries, one mask per query,
+exact masks, `C = 20` (`C = 10`: no re-rank stage). The two-hop column
+includes the mask conversion and the re-rank; the scan columns include the
+re-rank. The scan probes the nearest centroids by L2 and its two columns
+are float16 scores (divisor 64) and int32 scores:
+
+| Recall@10 | two-hop: `itopk_size`, q/s | scan, float16 scores: probes, q/s | scan, int32 scores: probes, q/s | scan floor, q/s |
+|---|---|---|---|---|
+| 0.98 | 1024: 0.981, 30.5k | 384: 0.979, 10.2k | 384: 0.980, 7.1k | 28.9k |
+| 0.988 | 1536: 0.988, 35.1k | 512: 0.988, 8.4k | 512: 0.988, 5.8k | 25.0k |
+| 0.997 | 2048: 0.997, 28.2k | 1024: 0.996, 5.0k | 1024: 0.997, 3.3k | 17.5k |
+| 0.998 | 4096: 0.998, 20.1k | 1536: 0.998, 3.6k | 1536: 0.999, 2.3k | 14.4k |
+| 0.918, no re-rank | 2048: 0.919, 35.5k | 1536: 0.918, 3.7k | 1024: 0.918, 3.3k | 15.7k |
+
+Read the table with these limits:
+
+- Between 62 and 85 % of a scan call in this benchmark is `torch.topk` over
+  the op's unsorted score matrix (64 rows of 3 to 18 million scores), not
+  the scan op. The script selects the top rows that way because no module
+  of this repository consumes `fused_kmean_ann` output; a caller with
+  another selection step gets other scan figures. The sources contain one
+  such step, `is_topk` (`silvertorch/ops/csrc/is_topk.cpp`, `is_topk.cu`: it
+  marks the top `k` scores of each row of a float score matrix), but
+  `setup.py` does not build it, and it was not built or timed here. "Scan
+  floor" is the centroid probe, the op and the re-rank alone, from a
+  separate one-process timing of the op (made with the dot-product probe;
+  the lists probed by L2 differ slightly): no scan can be faster, since the
+  scores must be read at least once, and it is not a measurement of any
+  scan. So the graph search
+  was between 1.1 and 1.6 times (against the floor) and 3 to 9 times
+  (against the scan as measured) faster at recall 0.98 to 0.998.
+- Without a re-rank both engines stop near 0.92 on these int8 rows (graph
+  search 0.788, 0.908, 0.919 at `itopk_size` 256, 1024, 2048; scan 0.865,
+  0.912, 0.920 at 128, 512, 2048 probes). Re-ranking 20 candidates brings
+  the graph search to 0.838, 0.981, 0.997, the values of the float16 graph
+  search without re-ranking (0.850, 0.981, 0.996) except at 256.
+  Re-ranking 50 or 100 candidates instead of 20 gave the scan nothing; for
+  the graph search the small gain at `itopk_size` 256 also appears on
+  float16 rows, where the re-rank changes no order, so it comes from the
+  larger `k` of the search call.
+- The re-rank stage took 0.37 to 0.45 ms per call of 64 queries for 20, 50
+  and 100 candidates alike: a third of a two-hop call at `itopk_size` 256
+  (84.9k q/s without it and without the mask conversion, 52.5k with it).
+- int8 did not change the speed of the graph search (84.9k, 44.1k, 39.3k
+  q/s at `itopk_size` 256, 1024, 2048 against 84.9k, 43.8k, 37.5k on
+  float16 rows, search stage alone). `itopk_size` 1536 was faster than 1024
+  in every process (1.17 ms against 1.45 ms per call); see the known limit
+  on slow calls.
+- Device memory, tensor sizes: int8 table 3,547 MiB (graph search) or 4,257
+  MiB (scan) against 6,385 MiB and 8,514 MiB for float16; the graph 5,676
+  MiB; the float32 re-rank table 11,529 MiB. The int8 table with the graph
+  and a float32 re-rank table on the device (20,752 MiB) is larger than the
+  float16 table with the graph (12,061 MiB), which reaches the same recall
+  without a re-rank.
+- Not run: a graph built on int8 rows at full size, a float16 re-rank
+  table, a scale per row (`per_embedding_scale`), other quantizers or
+  divisors, Bloom masks with int8 rows, `k` other than 10, batches other
+  than 64, real embeddings.
 
 ### 8. Troubleshooting
 
