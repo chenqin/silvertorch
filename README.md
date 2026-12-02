@@ -104,7 +104,72 @@ GPU in a few microseconds per query. A document is a small set of
 a packed bloom index once, then evaluate boolean queries (`AND`, `OR`,
 `NOT`, parens) over millions of documents in a single fused kernel.
 
-### Example 1 — Low-level ops API (recommended for production pipelines)
+In this fork the default way to search embeddings under those filters is the
+two-hop CAGRA graph search: the bloom index gives one mask per query, and the
+graph search returns the nearest rows that pass it. Example 1 is that whole
+path. It needs the build with the cuVS switch
+([Build switch](#2-build-switch)); Examples 2 and 3 show the bloom index on
+its own and run on the default build, CPU included.
+
+### Example 1 — Filtered vector search: bloom masks + two-hop CAGRA (default)
+
+```python
+import silvertorch.ops._load_ops  # noqa: F401  registers torch.ops.st.*
+import torch
+from silvertorch.modules import CagraTwoHopSearchModuleBuilder
+
+device = torch.device("cuda")
+
+# ----- A corpus: 20,000 rows with an embedding and one feature each -----
+# Feature 1 is "category" (20 values); row i has category i % 20.
+N, D, B, TOP_K = 20_000, 64, 8, 10
+torch.manual_seed(0)
+embeddings = torch.randn(N, D, device=device)
+queries = torch.randn(B, D, device=device)
+
+feature_ids = torch.tensor([1], dtype=torch.int32, device=device)
+feature_offsets = torch.arange(N + 1, dtype=torch.long, device=device)
+feature_values = torch.arange(N, dtype=torch.long, device=device) % 20
+
+# ----- 1. Build the bloom index and the search graph, once -----
+K, HASH_K = 4, 7
+bloom_index, bundle_b_offsets = torch.ops.st.bloom_index_build(
+    feature_ids, feature_offsets, feature_values, 32.0, K
+)
+searcher = (
+    CagraTwoHopSearchModuleBuilder("inner_product")
+    .set_embeddings(embeddings)
+    .set_search_params(itopk_size=256)
+    .set_device(device)
+    .build()
+)
+
+# ----- 2. One boolean filter per query -> one packed mask per query -----
+expressions = [f"1:{b % 20}" for b in range(B)]
+_, [plans_data, plans_offsets] = torch.ops.st.parse_expression_query_batch(
+    expressions, torch.full((B,), K, dtype=torch.long), HASH_K, True, 5
+)
+mask = torch.ops.st.bloom_index_search_batch(
+    bloom_index, bundle_b_offsets,
+    plans_data.to(device), plans_offsets.to(device),
+    K, HASH_K, False,   # return_bool_mask=False: int64 words, one row per query
+)
+
+# ----- 3. Nearest neighbours among the rows that pass each query's filter -----
+scores, indices, _ = searcher(queries, TOP_K, mask)
+
+print(indices[0].tolist())            # 10 row ids, best first, all of category 0
+print((indices[0] % 20).tolist())     # [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+```
+
+The filter is applied during the search, not afterwards, so every query gets
+`TOP_K` rows of its own category even though only 5% of the rows pass. The
+module pads the rows as cuVS needs, builds the graph and converts the masks;
+[Usage example (ops)](#3-usage-example-ops) shows the same steps as single
+ops, and [Contracts](#5-contracts) and [Known limits](#6-known-limits) say
+what the search accepts and where the IVF scan is still the better choice.
+
+### Example 2 — Low-level ops API (recommended for production pipelines)
 
 ```python
 import silvertorch.ops._load_ops  # noqa: F401  registers torch.ops.st.*
@@ -209,11 +274,11 @@ To run on GPU, move the input tensors to CUDA before calling
 on CPU; only `plans_data` and `plans_offsets` need `.cuda()` before the
 search call.
 
-### Example 2 — High-level Module API (recommended for `nn.Module` pipelines)
+### Example 3 — High-level Module API (recommended for `nn.Module` pipelines)
 
 The same flow wrapped in `torch.nn.Module`s, ready to plug into a serving
 graph or `torch.compile`-traced model. This snippet is self-contained — it
-re-defines the same 4-document corpus from Example 1 so you can run it
+re-defines the same 4-document corpus from Example 2 so you can run it
 standalone:
 
 ```python
@@ -224,7 +289,7 @@ from silvertorch.modules import (
     FilterQueryParserModule,
 )
 
-# Same 4-doc / 2-feature corpus as Example 1.
+# Same 4-doc / 2-feature corpus as Example 2.
 feature_ids = torch.tensor([1, 2], dtype=torch.int32)
 feature_values = torch.tensor(
     [100, 200, 201, 100, 101, 200, 102, 202, 100, 200, 203],
@@ -236,9 +301,9 @@ feature_offsets = torch.tensor(
 
 K, HASH_K = 3, 7
 
-# 1. Build the index (using the ops API as in Example 1). Use B_MULTIPLIER=5.0
+# 1. Build the index (using the ops API as in Example 2). Use B_MULTIPLIER=5.0
 #    or higher to keep the bloom-filter false-positive rate low — see the
-#    note under Example 1.
+#    note under Example 2.
 bloom_index, bundle_b_offsets = torch.ops.st.bloom_index_build(
     feature_ids, feature_offsets, feature_values, 5.0, K
 )
