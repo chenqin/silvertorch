@@ -20,20 +20,23 @@ extern "C" {
 enum { ST_CUVS_OK = 0, ST_CUVS_ERR_ARGUMENT = 1, ST_CUVS_ERR_CUVS = 2,
        ST_CUVS_ERR_MEMORY = 3, ST_CUVS_ERR_UNKNOWN = 4 };
 enum { ST_CUVS_METRIC_INNER_PRODUCT = 0, ST_CUVS_METRIC_L2 = 1 };
-enum { ST_CUVS_DTYPE_FLOAT32 = 0, ST_CUVS_DTYPE_FLOAT16 = 1 };
+/* INT8: signed 8-bit rows and queries. Distances are computed on the raw integer values and
+ * returned as float32: the squared L2 distance or the dot product, with no scale applied. */
+enum { ST_CUVS_DTYPE_FLOAT32 = 0, ST_CUVS_DTYPE_FLOAT16 = 1, ST_CUVS_DTYPE_INT8 = 2 };
 
 typedef struct st_cuvs_search_args {
   int32_t device;        /* CUDA ordinal; the caller has made it current on this thread */
   int32_t dtype;         /* ST_CUVS_DTYPE_*: element type of dataset and queries */
   int32_t metric;        /* ST_CUVS_METRIC_* */
   int32_t reserved;      /* must be 0 (future: bitset layout tag) */
-  const void* dataset;   /* device [n_rows, dim], contiguous, dim * itemsize % 16 == 0,
+  const void* dataset;   /* device [n_rows, dim], contiguous, dim * itemsize % 16 == 0
+                            (float32: dim % 4, float16: dim % 8, int8: dim % 16),
                             pointer 16-byte aligned */
   int64_t n_rows;
   int64_t dim;
   const uint32_t* graph; /* device [n_rows, graph_degree] */
   int64_t graph_degree;
-  const void* queries;   /* device [n_queries, dim] */
+  const void* queries;   /* device [n_queries, dim], element type of the dataset */
   int64_t n_queries;
   int64_t k;
   const uint32_t* const* query_bitsets; /* DEVICE array [n_queries] of device pointers, each to

@@ -61,8 +61,21 @@ Setup.
   3. Tables. inner_product: one table, shared by both engines when they use the same row order,
      zero-padded to the next width fused_kmean_ann supports. l2: the scan gets [x, -|x|^2] rows
      against [2q, 1] queries; CAGRA gets pad_rows_for_cagra(x).
+     --dtype int8: the rows are quantized by cagra_utils.quantize_to_int8 with one global scale
+     (127 / max|x|, or --int8-scale): a stated choice of this script, not the quantizer of any
+     system. CAGRA gets them zero-padded to a multiple of 16 columns, the scan to its next
+     width. The queries are int8 as well (both engines take queries in the table's type): with
+     their own scale under inner_product, with the scale of the rows under l2. The scan scores
+     int8 rows by dot product only, also when the metric of the run is
+     l2: then CAGRA walks by squared L2 of the int8 rows, the scan ranks by their dot product,
+     and probe, re-rank and truth are by L2. On rows of one norm the two rankings agree up to
+     the quantization. The scan's scores are exact int32 sums; with --scan-divisor D they are
+     float16 (sum / D): 11 significant bits, so near-equal rows tie, and torch.topk over them
+     takes a different time than over int32.
   4. Graph: cagra_build over the CAGRA table (degree --graph-degree, intermediate degree twice
-     that), or --graph-raw (relabelled when --cagra-order is cluster).
+     that), or over the float rows (--graph-rows float16 / float32) and by --graph-metric, or
+     --graph-raw (relabelled when --cagra-order is cluster). A graph is only neighbour ids, so
+     one built on float rows can be searched with an int8 table of the same rows.
   5. Masks.
      synthetic: feature 1 is the row's IVF list modulo --labels (a cluster-correlated label),
        feature 2 a uniform bucket in 0..99. Query i uses, by i % 4:
@@ -85,8 +98,10 @@ Setup.
      very mask the engines received, once, untimed.
      Reference truth (dataset directories only): the exact answers under the exact filters,
      from the filter set's truth-k<K'>.i64 (one mask per query) or truth-k<K'>-b<batch>.i64
-     (shared) when such a file exists, results are judged in dataset row ids and the metric of
-     the run is the manifest's; otherwise computed here when the masks come from a Bloom index.
+     (shared) when such a file exists and results are judged in dataset row ids; otherwise
+     computed here when the masks come from a Bloom index. When the run uses the other metric
+     than the manifest, the file is still read: recall_exact_filter is then the recall against
+     the answers by the manifest metric, and no warning is given for an overlap below 1.
      Results get a second recall against it (recall_exact_filter: a result that passes a Bloom
      mask but fails the exact filter is a miss), and the "truth" record says how far the two
      truths agree. For exact masks that overlap should be 1; a lower value is logged as a
@@ -101,8 +116,22 @@ Timed stages, each bracketed by torch.cuda.synchronize():
   scan_ms     centroid probe, fused_kmean_ann on int64 masks, top-k; with --rescore-slack S the
               top k * (1 + S) candidates are re-ranked by exact float32 scores; with
               --cagra-order original the positions are mapped to dataset rows
+  rerank_ms   only with --rerank-candidates C > k: cagra_utils.rerank_candidates on the float
+              rows (--rerank-dtype) in the judged row order, the same call and the same table
+              for both engines
 With --ids-to-host the search stage of both engines also copies the result ids to the host, as
 callers that consume ids on the CPU do.
+
+Two-stage runs (--rerank-candidates C1 C2 ...): every itopk / nprobe variant runs once per C.
+CAGRA is called with k = C; the scan keeps its top C by scan score and maps them to judged ids
+inside scan_ms. For C > k the candidates stay on the device, the re-rank stage follows as its
+own timed stage and the host copy of --ids-to-host moves to its end; C = k runs without it.
+The result records then carry "candidates", recall_before_rerank (the first k candidates in the
+engine's own order), candidate_recall (share of the exact answers among the C candidates),
+recall (after the re-rank), qps_search, qps_rerank and qps_search_and_rerank. The per-bucket
+latency stays the search stage alone. --rescore-slack is the older, scan-only inline re-score
+and cannot be combined with it. The candidate count is a parameter of the run, not a
+recommendation.
 
 Protocol, per engine and per variant (itopk for cagra, nprobe for the scan): the first call is
 reported as first_call_ms and excluded; then one quality pass and --reps timed passes over every
@@ -137,6 +166,7 @@ Records (field "record"):
            to a full batch), timed with the same number of repetitions.
   skipped  a variant that cannot run (k above the itopk bound)
 """
+
 from __future__ import annotations
 
 import argparse
@@ -170,6 +200,7 @@ EVAL_MASK_BYTES = (
 IVF_CHECK_ROWS = (
     4096  # rows sampled for the checksum that ties an --ivf-cache file to its data
 )
+DTYPES = {"float32": torch.float32, "float16": torch.float16, "int8": torch.int8}
 INVALID = -1
 VIOLATION_KEYS = ("failing", "duplicates", "out_of_range", "non_prefix")
 
@@ -484,7 +515,9 @@ def read_manifest(directory: str) -> Dict[str, List[List[str]]]:
 class RealData:
     """A dataset directory in the layout of the module docstring. numpy is needed only here."""
 
-    def __init__(self, directory: str, filter_set: str) -> None:
+    def __init__(
+        self, directory: str, filter_set: str, rows_limit: Optional[int] = None
+    ) -> None:
         import numpy as np
 
         self.np = np
@@ -500,6 +533,11 @@ class RealData:
                 )
             sizes.append(int(values[0]))
         self.rows, self.dims = sizes
+        file_words = (self.rows + 31) // 32
+        # rows_limit: the table is the first rows of vectors.f32 and of every filter.
+        self.limited = rows_limit is not None and rows_limit < self.rows
+        if self.limited:
+            self.rows = rows_limit
         values = man.get("metric", [[]])[0]
         self.metric = values[0] if values else "l2"
         self.filter_dir = fdir = os.path.join(directory, "filters", filter_set)
@@ -516,13 +554,13 @@ class RealData:
         self.words = (self.rows + 31) // 32
         path = os.path.join(fdir, "filters.u32")
         size = os.path.getsize(path)
-        if size == 0 or size % (4 * self.words):
+        if size == 0 or size % (4 * file_words):
             raise SystemExit(
-                f"cagra_two_hop_bench: {path}: {size} bytes is not a multiple of {self.words} "
+                f"cagra_two_hop_bench: {path}: {size} bytes is not a multiple of {file_words} "
                 f"uint32 words"
             )
         self.filters = np.memmap(
-            path, dtype="<i4", mode="r", shape=(size // (4 * self.words), self.words)
+            path, dtype="<i4", mode="r", shape=(size // (4 * file_words), file_words)
         )
         if len(self.query_filter) != len(self.queries):
             raise SystemExit(
@@ -554,6 +592,8 @@ class RealData:
         tag: "" (each query under its own filter) or "-b<batch>" (every query of a batch under
         the filter of the batch's first query)."""
         np, fdir = self.np, self.filter_dir
+        if self.limited:  # the files hold answers over all the rows
+            return None, None
         best = None
         for name in os.listdir(fdir):
             if name.startswith("truth-k") and name.endswith(tag + ".i64"):
@@ -579,7 +619,7 @@ class RealData:
         self, f: int, device: torch.device, n_words: Optional[int] = None
     ) -> torch.Tensor:
         """int32 (1, n_words): the first words of filter f, cuVS layout, original row order."""
-        w = self.np.array(self.filters[f][:n_words] if n_words else self.filters[f])
+        w = self.np.array(self.filters[f][: n_words if n_words else self.words])
         return torch.from_numpy(w).to(device)[None, :]
 
 
@@ -850,6 +890,12 @@ class Bench:
         None  # int64 (queries, k): exact answers under the exact filters
     )
     reference_source: Optional[str] = None
+    reference_same_metric: bool = (
+        True  # the reference truth is by the metric of the run
+    )
+    rerank_table: Optional[torch.Tensor] = (
+        None  # float (N, d) in the judged order: the table of the re-rank step
+    )
 
     @property
     def source(self) -> MaskSource:
@@ -905,13 +951,13 @@ def bucket_of(rate: float) -> int:
 
 # ------------------------------------------------------------------------------------- engines
 def cagra_search(
-    b: Bench, batch: Batch, bitset: torch.Tensor, itopk: int
+    b: Bench, batch: Batch, bitset: torch.Tensor, itopk: int, k: Optional[int] = None
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.st.cagra_two_hop_search(
         b.cagra_table,
         b.graph,
         batch.q_cagra,
-        b.args.k,
+        b.args.k if k is None else k,
         b.metric,
         bitset,
         filtering_bit_index=batch.index,
@@ -923,7 +969,11 @@ def cagra_search(
 def scan_sub_batch(b: Bench, nprobe: int) -> int:
     """Queries per fused_kmean_ann call: the op's output offsets (row x width) must stay below 2^31."""
     wmax = max(1, b.ivf.max_width(nprobe))
-    esize = b.scan_table.element_size()
+    # int8 rows are scored in int32, or in float16 with a divisor; float rows in their own dtype.
+    if b.scan_table.dtype == torch.int8:
+        esize = 4 if b.args.scan_divisor is None else 2
+    else:
+        esize = b.scan_table.element_size()
     return max(
         1,
         min(
@@ -946,8 +996,13 @@ def _scan_once(
     masks: torch.Tensor,
     index: Optional[torch.Tensor],
     nprobe: int,
+    ncand: Optional[int] = None,
 ) -> torch.Tensor:
+    """int64 judged ids, best first, INVALID where the scan found nothing: (B, k), or with
+    ncand the (B, ncand) candidates by scan score for a separate re-rank step."""
     ivf, k, slack = b.ivf, b.args.k, b.args.rescore_slack
+    if ncand is not None:
+        k, slack = ncand, None
     dots = q_exact @ ivf.centroids.T
     if b.metric == "l2":
         probe = (
@@ -973,7 +1028,7 @@ def _scan_once(
         width,
         masks,
         INVALID,
-        -1,
+        -1 if b.args.scan_divisor is None else b.args.scan_divisor,
         index,
         None,
     )
@@ -981,7 +1036,12 @@ def _scan_once(
     top = scores.topk(kc, dim=1)
     cand = indices.gather(1, top.indices).long()
     # Holes (rows that fail the mask, padding) carry the invalid index and the dtype minimum.
-    valid = (cand >= 0) & (top.values > torch.finfo(scores.dtype).min)
+    lowest = (
+        torch.finfo(scores.dtype).min
+        if scores.is_floating_point()
+        else torch.iinfo(scores.dtype).min
+    )
+    valid = (cand >= 0) & (top.values > lowest)
     if slack is not None:
         # Re-rank the candidates by exact float32 scores of the unpadded rows.
         rows = b.rows_exact[cand.clamp(min=0)]
@@ -1003,10 +1063,33 @@ def _scan_once(
 
 
 def scan_search(
-    b: Bench, batch: Batch, masks: torch.Tensor, nprobe: int, sub: int
+    b: Bench,
+    batch: Batch,
+    masks: torch.Tensor,
+    nprobe: int,
+    sub: int,
+    ncand: Optional[int] = None,
 ) -> torch.Tensor:
-    """int64 (B, k) judged ids, best first, INVALID where the scan found nothing."""
+    """int64 (B, k) judged ids, best first, INVALID where the scan found nothing. With ncand:
+    the (B, ncand) candidates of a later re-rank step, left on the device."""
     n_queries = batch.q_exact.shape[0]
+    if ncand is not None:
+        outs = []
+        for s in range(0, n_queries, sub):
+            e = min(s + sub, n_queries)
+            if batch.index is None:
+                m, ix = masks[s:e], None
+            elif sub >= n_queries:
+                m, ix = masks, batch.index
+            else:
+                u, inv = torch.unique(batch.index[s:e], return_inverse=True)
+                m, ix = masks[u].contiguous(), inv.contiguous()
+            outs.append(
+                _scan_once(
+                    b, batch.q_exact[s:e], batch.q_scan[s:e], m, ix, nprobe, ncand
+                )
+            )
+        return outs[0] if len(outs) == 1 else torch.cat(outs)
     if sub >= n_queries:
         return _host(
             b, _scan_once(b, batch.q_exact, batch.q_scan, masks, batch.index, nprobe)
@@ -1047,6 +1130,11 @@ def _timing_fields(
         )
     n_queries = len(lat[search]) * b.args.batch
     out["qps_search"] = round(n_queries / (sum(lat[search]) / 1e3), 1)
+    if lat.get("rerank"):
+        out["qps_rerank"] = round(n_queries / (sum(lat["rerank"]) / 1e3), 1)
+        out["qps_search_and_rerank"] = round(
+            n_queries / ((sum(lat[search]) + sum(lat["rerank"])) / 1e3), 1
+        )
     out["qps_end_to_end"] = round(
         n_queries / (sum(sum(v) for v in lat.values()) / 1e3), 1
     )
@@ -1054,29 +1142,50 @@ def _timing_fields(
     return out
 
 
-def run_cagra(b: Bench, itopk: int) -> Dict[str, Any]:
+def rerank(b: Bench, batch: Batch, candidates: torch.Tensor) -> torch.Tensor:
+    """The re-rank step of both engines: int64 (B, k) judged ids by exact float32 scores of the
+    re-rank table, from (B, C) candidate ids in the judged order."""
+    return cagra_utils.rerank_candidates(
+        b.rerank_table, batch.q_exact, candidates, b.args.k, b.metric, INVALID
+    )[1]
+
+
+def run_cagra(b: Bench, itopk: int, ncand: Optional[int] = None) -> Dict[str, Any]:
     """First call, quality pass, timed passes and per-bucket timing of one itopk variant. Quality
     fields are filled in later by evaluate(), so that nothing but the engine runs before the timing.
+    ncand: the search returns that many candidates; above k they go through the re-rank step.
     """
     dev, n, reps = b.device, b.n, b.args.reps
+    k = b.args.k
+    kk = k if ncand is None else ncand
+    two_stage = kk > k
     convert = torch.ops.st.filtering_bit_mask_to_bitset
     torch.cuda.reset_peak_memory_stats(dev)
     free_start = _free_bytes(b)
 
+    def search(batch: Batch, bitset: torch.Tensor) -> torch.Tensor:
+        # Followed by the re-rank step, the candidates stay on the device.
+        out = cagra_search(b, batch, bitset, itopk, kk)[1]
+        return out if two_stage else _host(b, out)
+
     first = b.batches[0]
     bitset, _ = convert(b.source.masks(first.prepared), n)
-    _, first_ms = timed_ms(
-        dev, lambda: _host(b, cagra_search(b, first, bitset, itopk)[1])
-    )
+    _, first_ms = timed_ms(dev, lambda: search(first, bitset))
     free_low = _free_bytes(b)
 
-    ids = []
+    ids, before, cands = [], [], []
     for batch in b.batches:
         bitset, _ = convert(b.source.masks(batch.prepared), n)
-        ids.append(cagra_search(b, batch, bitset, itopk)[1].long())
+        got = cagra_search(b, batch, bitset, itopk, kk)[1].long()
+        if ncand is not None:
+            before.append(got[:, :k].contiguous())
+            cands.append(got)
+        ids.append(rerank(b, batch, got) if two_stage else got)
 
     state = _state_fields(b)
     lat: Dict[str, List[float]] = {"bloom": [], "convert": [], "cagra": []}
+    if two_stage:
+        lat["rerank"] = []
     for _ in range(reps):
         for batch in b.batches:
             if b.source.measured_bloom:
@@ -1086,10 +1195,11 @@ def run_cagra(b: Bench, itopk: int) -> Dict[str, Any]:
                 masks = b.source.masks(batch.prepared)
             (bitset, _), t = timed_ms(dev, lambda: convert(masks, n))
             lat["convert"].append(t)
-            _, t = timed_ms(
-                dev, lambda: _host(b, cagra_search(b, batch, bitset, itopk)[1])
-            )
+            got, t = timed_ms(dev, lambda: search(batch, bitset))
             lat["cagra"].append(t)
+            if two_stage:
+                _, t = timed_ms(dev, lambda: _host(b, rerank(b, batch, got)))
+                lat["rerank"].append(t)
     free_low = min(free_low, _free_bytes(b))
     peak = torch.cuda.max_memory_allocated(dev)
 
@@ -1099,11 +1209,7 @@ def run_cagra(b: Bench, itopk: int) -> Dict[str, Any]:
         for batch in batches:
             bitset, _ = convert(b.source.masks(batch.prepared), n)
             for _ in range(reps):
-                values.append(
-                    timed_ms(
-                        dev, lambda: _host(b, cagra_search(b, batch, bitset, itopk)[1])
-                    )[1]
-                )
+                values.append(timed_ms(dev, lambda: search(batch, bitset))[1])
         bucket_lat.append(values)
 
     row = {
@@ -1111,6 +1217,7 @@ def run_cagra(b: Bench, itopk: int) -> Dict[str, Any]:
         "engine": "cagra",
         "itopk": itopk,
         "search_width": 1,
+        **_candidate_fields(b, ncand),
         "first_call_ms": round(first_ms, 3),
         **state,
         **_timing_fields(b, lat, "cagra"),
@@ -1126,33 +1233,67 @@ def run_cagra(b: Bench, itopk: int) -> Dict[str, Any]:
             "device_free_drop_mib": mib(max(0, free_start - free_low)),
             "_stage": "cagra",
             "_ids": ids,
+            "_before": before,
+            "_cands": cands,
             "_bucket_lat": bucket_lat,
         }
     )
     return row
 
 
-def run_scan(b: Bench, nprobe: int) -> Dict[str, Any]:
+def _candidate_fields(b: Bench, ncand: Optional[int]) -> Dict[str, Any]:
+    if ncand is None:
+        return {}
+    return {
+        "candidates": ncand,
+        "rerank": ncand > b.args.k,
+        "rerank_table": (
+            f"{str(b.rerank_table.dtype).replace('torch.', '')} {list(b.rerank_table.shape)}"
+            if ncand > b.args.k
+            else None
+        ),
+    }
+
+
+def run_scan(b: Bench, nprobe: int, ncand: Optional[int] = None) -> Dict[str, Any]:
+    """ncand: the scan keeps its top ncand rows as candidates (dataset or cluster positions
+    mapped to judged ids); above k they go through the re-rank step."""
     dev, reps = b.device, b.args.reps
+    k = b.args.k
+    two_stage = ncand is not None and ncand > k
     sub = scan_sub_batch(b, nprobe)
     torch.cuda.reset_peak_memory_stats(dev)
     free_start = _free_bytes(b)
 
+    def search(batch: Batch, masks: torch.Tensor) -> torch.Tensor:
+        if ncand is None:
+            return scan_search(b, batch, masks, nprobe, sub)
+        out = scan_search(b, batch, masks, nprobe, sub, ncand)
+        # Followed by the re-rank step, the candidates stay on the device.
+        return out if two_stage else _host(b, out)
+
     source = b.scan_source
     first = b.batches[0]
     masks = source.masks(first.prepared)
-    _, first_ms = timed_ms(dev, lambda: scan_search(b, first, masks, nprobe, sub))
+    _, first_ms = timed_ms(dev, lambda: search(first, masks))
     b.matmul_ran = True  # the centroid probe
     free_low = _free_bytes(b)
 
-    ids = []
+    ids, before, cands = [], [], []
     for batch in b.batches:
-        ids.append(
-            scan_search(b, batch, source.masks(batch.prepared), nprobe, sub).to(dev)
-        )
+        masks = source.masks(batch.prepared)
+        if ncand is None:
+            ids.append(scan_search(b, batch, masks, nprobe, sub).to(dev))
+            continue
+        got = scan_search(b, batch, masks, nprobe, sub, ncand)
+        before.append(got[:, :k].contiguous())
+        cands.append(got)
+        ids.append(rerank(b, batch, got) if two_stage else before[-1])
 
     state = _state_fields(b)
     lat: Dict[str, List[float]] = {"bloom": [], "scan": []}
+    if two_stage:
+        lat["rerank"] = []
     for _ in range(reps):
         for batch in b.batches:
             if source.measured_bloom:
@@ -1160,8 +1301,11 @@ def run_scan(b: Bench, nprobe: int) -> Dict[str, Any]:
                 lat["bloom"].append(t)
             else:
                 masks = source.masks(batch.prepared)
-            _, t = timed_ms(dev, lambda: scan_search(b, batch, masks, nprobe, sub))
+            got, t = timed_ms(dev, lambda: search(batch, masks))
             lat["scan"].append(t)
+            if two_stage:
+                _, t = timed_ms(dev, lambda: _host(b, rerank(b, batch, got)))
+                lat["rerank"].append(t)
     free_low = min(free_low, _free_bytes(b))
     peak = torch.cuda.max_memory_allocated(dev)
 
@@ -1171,9 +1315,7 @@ def run_scan(b: Bench, nprobe: int) -> Dict[str, Any]:
         for batch in batches:
             masks = source.masks(batch.prepared)
             for _ in range(reps):
-                values.append(
-                    timed_ms(dev, lambda: scan_search(b, batch, masks, nprobe, sub))[1]
-                )
+                values.append(timed_ms(dev, lambda: search(batch, masks))[1])
         bucket_lat.append(values)
 
     row = {
@@ -1182,6 +1324,17 @@ def run_scan(b: Bench, nprobe: int) -> Dict[str, Any]:
         "nprobe": nprobe,
         "scan_sub_batch": sub,
         "rescore_slack": b.args.rescore_slack,
+        "scan_scores": (
+            (
+                "int32 dot products of the int8 rows (no divisor)"
+                if b.args.scan_divisor is None
+                else f"float16: int8 dot products / {b.args.scan_divisor}"
+            )
+            if b.scan_table.dtype == torch.int8
+            else str(b.scan_table.dtype).replace("torch.", "")
+        ),
+        "scan_divisor": b.args.scan_divisor,
+        **_candidate_fields(b, ncand),
         "first_call_ms": round(first_ms, 3),
         **state,
         **_timing_fields(b, lat, "scan"),
@@ -1192,6 +1345,8 @@ def run_scan(b: Bench, nprobe: int) -> Dict[str, Any]:
             "device_free_drop_mib": mib(max(0, free_start - free_low)),
             "_stage": "scan",
             "_ids": ids,
+            "_before": before,
+            "_cands": cands,
             "_bucket_lat": bucket_lat,
         }
     )
@@ -1240,6 +1395,20 @@ def exact_filter_passes(
         if spec not in exact:
             exact[spec] = b.filters.exact(spec, order)
     return torch.stack([exact[spec] for spec in specs])
+
+
+def found(truth: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """int64 (Q,): exact answers of each query that occur among its ids (any number of ids per
+    query; a repeated id counts once)."""
+    out = torch.zeros(truth.shape[0], dtype=torch.int64, device=truth.device)
+    for s in range(0, truth.shape[0], 64):
+        e = s + 64
+        out[s:e] = (
+            ((truth[s:e, :, None] == ids[s:e, None, :]).any(2) & (truth[s:e] >= 0))
+            .sum(1)
+            .long()
+        )
+    return out
 
 
 def hits(ids: torch.Tensor, truth: torch.Tensor) -> torch.Tensor:
@@ -1314,7 +1483,11 @@ def ensure_truth(b: Bench) -> None:
                 "reference_empty": int((~use).sum()),
             }
         )
-        if not b.source.measured_bloom and row["reference_overlap"] not in (None, 1.0):
+        if (
+            b.reference_same_metric
+            and not b.source.measured_bloom
+            and row["reference_overlap"] not in (None, 1.0)
+        ):
             log(
                 f"WARNING: the masks are the exact filters, but the reference truth ({b.reference_source}) "
                 f"agrees with the computed truth on only {row['reference_overlap']} of its answers: it does "
@@ -1365,6 +1538,23 @@ def evaluate(b: Bench, pending: List[Dict[str, Any]]) -> None:
         returned = (ids >= 0).sum(1)
         stage = row.pop("_stage")
         bucket_lat = row.pop("_bucket_lat")
+        before, cands = row.pop("_before", []), row.pop("_cands", [])
+        if cands and bool(scored.any()):
+            # Two-stage rows: the first k candidates in the engine's own order, and how many of
+            # the exact answers are among all the candidates (the ceiling of the re-rank step).
+            use = scored.to(truth.device)
+            share = (
+                found(truth, torch.cat(cands)).double() / truth_count.clamp(min=1)
+            )[use]
+            row.update(
+                {
+                    "recall_before_rerank": round(
+                        float(cagra_utils.recall(torch.cat(before), truth)), 6
+                    ),
+                    "candidate_recall": round(float(share.mean()), 6),
+                    "candidate_recall_min": round(float(share.min()), 6),
+                }
+            )
         row.update(
             {
                 "recall": (
@@ -1648,9 +1838,58 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--dtype",
-        choices=("float32", "float16"),
+        choices=("float32", "float16", "int8"),
         default=None,
-        help="default: float32 for synthetic data, float16 for real data",
+        help="element type of both engines' tables. default: float32 for synthetic data, float16 "
+        "for real data. int8: rows quantized with one global scale (see the module docstring)",
+    )
+    p.add_argument(
+        "--int8-scale",
+        type=float,
+        default=None,
+        help="--dtype int8: the multiplier of the rows (default 127 / max|x|)",
+    )
+    p.add_argument(
+        "--scan-divisor",
+        type=int,
+        default=None,
+        help="--dtype int8: divisor_for_int8 of fused_kmean_ann. The scan then returns float16 "
+        "scores (dot product / divisor) instead of exact int32 sums; a parameter of the run",
+    )
+    p.add_argument(
+        "--rerank-candidates",
+        type=int,
+        nargs="+",
+        default=None,
+        help="candidates C per query that each engine returns, a sweep; values above --k are "
+        "re-ranked to k by cagra_utils.rerank_candidates on the float rows as a separate timed "
+        "stage, a value equal to --k runs without that stage",
+    )
+    p.add_argument(
+        "--rerank-dtype",
+        choices=("float32", "float16"),
+        default="float32",
+        help="element type of the re-rank table",
+    )
+    p.add_argument(
+        "--rows-limit",
+        type=int,
+        default=None,
+        help="real data: use only the first ROWS rows (a multiple of 64) of the table and of "
+        "every filter",
+    )
+    p.add_argument(
+        "--graph-rows",
+        choices=("table", "float32", "float16"),
+        default="table",
+        help="rows cagra_build reads when the graph is built here: the CAGRA table, or the float "
+        "rows in that element type (a graph built on float rows, searched on the table)",
+    )
+    p.add_argument(
+        "--graph-metric",
+        choices=("inner_product", "l2"),
+        default=None,
+        help="metric of cagra_build when the graph is built here (default: the metric of the run)",
     )
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--batch", type=int, default=64, help="queries per call")
@@ -1756,6 +1995,50 @@ def main() -> int:
         )
     if args.rescore_slack is not None and args.rescore_slack < 0:
         raise SystemExit("cagra_two_hop_bench: --rescore-slack must not be negative")
+    if args.rerank_candidates is not None:
+        if args.rescore_slack is not None:
+            raise SystemExit(
+                "cagra_two_hop_bench: --rerank-candidates and --rescore-slack are two ways to "
+                "re-rank; pass one of them"
+            )
+        if min(args.rerank_candidates) < args.k:
+            raise SystemExit(
+                f"cagra_two_hop_bench: --rerank-candidates must not be below --k {args.k}"
+            )
+    if args.dtype == "int8" and args.rescore_slack is not None:
+        raise SystemExit(
+            "cagra_two_hop_bench: --dtype int8 re-ranks with --rerank-candidates, not with "
+            "--rescore-slack"
+        )
+    if args.int8_scale is not None and not (
+        args.dtype == "int8" and 0 < args.int8_scale < float("inf")
+    ):
+        raise SystemExit(
+            "cagra_two_hop_bench: --int8-scale needs --dtype int8 and a positive finite value"
+        )
+    if args.scan_divisor is not None and not (
+        args.dtype == "int8" and args.scan_divisor >= 1
+    ):
+        raise SystemExit(
+            "cagra_two_hop_bench: --scan-divisor needs --dtype int8 and a positive value"
+        )
+    if args.rows_limit is not None:
+        if args.data is None or args.graph_raw or args.rows_limit < 1:
+            raise SystemExit(
+                "cagra_two_hop_bench: --rows-limit needs --data, a positive value and a graph "
+                "built here (no --graph-raw)"
+            )
+        if args.rows_limit % 64:
+            # A filter is cut at a whole word of both mask layouts (32 and 64 bits): a
+            # partial last word would keep bits of rows past the limit.
+            raise SystemExit(
+                "cagra_two_hop_bench: --rows-limit must be a multiple of 64"
+            )
+    if args.graph_raw and (args.graph_rows != "table" or args.graph_metric):
+        raise SystemExit(
+            "cagra_two_hop_bench: --graph-rows and --graph-metric apply to a graph built here; "
+            "drop them or drop --graph-raw"
+        )
     order = args.cagra_order or ("cluster" if args.data is None else "original")
     mask_source = args.mask_source or (
         "bloom" if args.data is None or args.bloom_period else "bitset"
@@ -1790,10 +2073,10 @@ def main() -> int:
         x, queries = x_cpu.to(device), q_cpu.to(device)
         del x_cpu, q_cpu
         metric = args.metric or "inner_product"
-        dtype = torch.float16 if args.dtype == "float16" else torch.float32
+        dtype = DTYPES[args.dtype or "float32"]
         data_name, filter_set = "synthetic", None
     else:
-        real = RealData(args.data, args.filter_set)
+        real = RealData(args.data, args.filter_set, args.rows_limit)
         x = real.load_vectors(device)
         queries = torch.from_numpy(real.queries.copy()).to(device)
         manifest_metric = {
@@ -1808,7 +2091,7 @@ def main() -> int:
                 f"cagra_two_hop_bench: manifest metric {real.metric!r} is not l2 or inner product; "
                 f"pass --metric"
             )
-        dtype = torch.float32 if args.dtype == "float32" else torch.float16
+        dtype = DTYPES[args.dtype or "float16"]
         data_name, filter_set = (
             os.path.basename(os.path.normpath(args.data)),
             args.filter_set,
@@ -1859,7 +2142,62 @@ def main() -> int:
 
     # ---- 3. tables
     cagra_table = scan_table = queries_cagra = queries_scan = None
-    if metric == "inner_product":
+    int8_info: Dict[str, Any] = {}
+    if dtype == torch.int8:
+        # One global scale for the rows. Inner product: the queries get a scale of their own
+        # (a factor per query batch does not change a ranking); l2: the scale of the rows.
+        some = next(iter(rows_by.values()))
+        row_scale = args.int8_scale
+        if row_scale is None:
+            low, high = torch.aminmax(some)
+            row_scale = 127.0 / max(abs(float(low)), abs(float(high)))
+        query_scale = row_scale if metric == "l2" else None
+        q8, query_scale = cagra_utils.quantize_to_int8(queries, query_scale)
+        clipped_queries = int(((queries * query_scale).abs() > 127.5).sum())
+        clipped_rows = sum(
+            int(((some[r : r + (1 << 20)] * row_scale).abs() > 127.5).sum())
+            for r in range(0, some.shape[0], 1 << 20)
+        )
+        if "cagra" in engines:
+            cagra_table = cagra_utils.pad_rows_for_cagra(
+                cagra_utils.quantize_to_int8(rows_by[order], row_scale)[0]
+            )
+            queries_cagra = zero_padded(q8, cagra_table.shape[1], dtype)
+        if "scan" in engines:
+            # fused_kmean_ann scores int8 rows by dot product only; there is no L2 encoding
+            # that fits int8, so under l2 the scan still ranks by dot product.
+            width = scan_width(dim)
+            if width is None:
+                raise SystemExit(
+                    f"cagra_two_hop_bench: {dim} dimensions: fused_kmean_ann supports at most "
+                    f"{SCAN_WIDTHS[-1]}"
+                )
+            scan_table = zero_padded(
+                cagra_utils.quantize_to_int8(rows_by["cluster"], row_scale)[0],
+                width,
+                dtype,
+            )
+            queries_scan = zero_padded(q8, width, dtype)
+        for name, t in (("rows", cagra_table), ("rows", scan_table), ("queries", q8)):
+            if t is not None and not bool(t.any()):
+                raise SystemExit(
+                    f"cagra_two_hop_bench: the int8 {name} are all zero; check --int8-scale"
+                )
+        int8_info = {
+            "int8_row_scale": row_scale,
+            "int8_query_scale": query_scale,
+            "int8_clipped_row_values": clipped_rows,
+            "int8_clipped_query_values": clipped_queries,
+            "int8_quantizer": "round(x * scale) clamped to [-127, 127], one scale for all rows",
+            "scan_int8_ranking": (
+                "int8 dot product"
+                + (" (the run's metric is l2)" if metric == "l2" else "")
+                if "scan" in engines
+                else None
+            ),
+        }
+        del q8, some
+    elif metric == "inner_product":
         width = scan_width(dim)
         if width is None:
             if "scan" in engines:
@@ -1906,6 +2244,18 @@ def main() -> int:
                     "cagra_two_hop_bench: the scan's L2 encoding ([x, -|x|^2] against [2q, 1]) overflows "
                     f"{str(dtype).replace('torch.', '')} on this data; pass --dtype float32 or --engines cagra"
                 )
+    # The re-rank table: the float rows in the judged order, one table for both engines (the
+    # scan maps its positions to judged ids before the re-rank step).
+    rerank_table = None
+    if args.rerank_candidates is not None and max(args.rerank_candidates) > args.k:
+        rerank_table = rows_by[order]
+        if args.rerank_dtype == "float16":
+            rerank_table = rerank_table.to(torch.float16)
+    graph_rows = None
+    if "cagra" in engines and not args.graph_raw and args.graph_rows != "table":
+        graph_rows = cagra_utils.pad_rows_for_cagra(
+            rows_by[order].to(DTYPES[args.graph_rows])
+        )
     del rows_by
     torch.cuda.empty_cache()
 
@@ -1942,11 +2292,25 @@ def main() -> int:
                     f"cagra_two_hop_bench: --graph-degree {degree} must be in [1, 224] and below "
                     f"the {n} rows"
                 )
-            graph = torch.ops.st.cagra_build(cagra_table, metric, degree, intermediate)
+            graph_metric = args.graph_metric or metric
+            graph = torch.ops.st.cagra_build(
+                cagra_table if graph_rows is None else graph_rows,
+                graph_metric,
+                degree,
+                intermediate,
+            )
             graph_info = {
                 "graph": "cagra_build",
+                "graph_built_on": (
+                    f"the CAGRA table ({str(dtype).replace('torch.', '')})"
+                    if graph_rows is None
+                    else f"the {args.graph_rows} rows"
+                ),
+                "graph_metric": graph_metric,
                 "intermediate_graph_degree": intermediate,
             }
+            del graph_rows
+            torch.cuda.empty_cache()
         torch.cuda.synchronize(device)
         graph_info.update(
             {
@@ -2036,6 +2400,7 @@ def main() -> int:
         bucket_of_query=[],
         bucket_batches=[],
         matmul_ran=use_matmul,
+        rerank_table=rerank_table,
     )
     shared_masks = mask_rows == 1
     bench.batches = [
@@ -2055,12 +2420,17 @@ def main() -> int:
             if mask_rows == args.batch
             else f"-b{args.batch}" if mask_rows == 1 else None
         )
-        # A truth file holds answers by the manifest metric, in dataset row ids.
-        usable = order == "original" and tag is not None and metric == manifest_metric
+        # A truth file holds answers by the manifest metric, in dataset row ids. A run by the
+        # other metric still reports its results against the file (recall_exact_filter is then
+        # the recall by the manifest metric), and the "truth" record says how far the two agree.
+        usable = order == "original" and tag is not None and manifest_metric is not None
         shipped, name = real.truth(args.k, tag) if usable else (None, None)
         if shipped is not None:
             bench.reference = torch.from_numpy(shipped[:nq]).to(device)
             bench.reference_source = f"{name}[:{args.k}]"
+            bench.reference_same_metric = metric == manifest_metric
+            if not bench.reference_same_metric:
+                bench.reference_source += f" (answers by {manifest_metric})"
         elif mask_source == "bloom":
             bench.reference_source = "computed"
 
@@ -2110,6 +2480,33 @@ def main() -> int:
             "ivf_empty_lists": None if ivf is None else int((ivf.sizes == 0).sum()),
             "cagra_table": None if cagra_table is None else list(cagra_table.shape),
             "scan_table": None if scan_table is None else list(scan_table.shape),
+            # Tensor sizes (elements x element size), not free-memory differences.
+            "cagra_table_mib": None if cagra_table is None else mib(cagra_table.nbytes),
+            "scan_table_mib": None if scan_table is None else mib(scan_table.nbytes),
+            "graph_mib": None if graph is None else mib(graph.nbytes),
+            "rerank_table": (
+                None
+                if rerank_table is None
+                else f"{args.rerank_dtype} {list(rerank_table.shape)}"
+            ),
+            "rerank_table_mib": (
+                None if rerank_table is None else mib(rerank_table.nbytes)
+            ),
+            "truth_rows_mib": mib(rows_exact.nbytes),
+            "rerank_table_is_truth_rows": rerank_table is not None
+            and rerank_table.data_ptr() == rows_exact.data_ptr(),
+            "scan_probe": (
+                None
+                if "scan" not in engines
+                else "float32 centroids, "
+                + (
+                    "largest dot product"
+                    if metric == "inner_product"
+                    else "nearest by L2"
+                )
+            ),
+            "rows_limit": args.rows_limit,
+            **int8_info,
             "tables_shared": cagra_table is not None
             and scan_table is not None
             and cagra_table.data_ptr() == scan_table.data_ptr(),
@@ -2152,15 +2549,28 @@ def main() -> int:
                     }
                 )
                 continue
-            log(f"cagra itopk {itopk}")
-            pending.append(run_cagra(bench, itopk))
+            for ncand in args.rerank_candidates or [None]:
+                if ncand is not None and ncand > bound:
+                    emit(
+                        {
+                            "record": "skipped",
+                            "engine": "cagra",
+                            "itopk": itopk,
+                            "candidates": ncand,
+                            "reason": f"{ncand} candidates exceed the bound {bound} of this itopk_size",
+                        }
+                    )
+                    continue
+                log(f"cagra itopk {itopk}" + ("" if ncand is None else f" C {ncand}"))
+                pending.append(run_cagra(bench, itopk, ncand))
         evaluate(bench, pending)
     if "scan" in engines:
         pending = []
         for nprobe in args.nprobe:
             nprobe = max(1, min(nprobe, args.nlist))
-            log(f"scan nprobe {nprobe}")
-            pending.append(run_scan(bench, nprobe))
+            for ncand in args.rerank_candidates or [None]:
+                log(f"scan nprobe {nprobe}" + ("" if ncand is None else f" C {ncand}"))
+                pending.append(run_scan(bench, nprobe, ncand))
         evaluate(bench, pending)
     log(f"done in {time.time() - t_start:.1f}s")
     return 0

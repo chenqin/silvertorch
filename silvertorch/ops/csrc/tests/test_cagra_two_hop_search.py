@@ -51,6 +51,14 @@ RECALL_FLOOR = 0.95
 RECALL_FLOOR_SKEWED_NORMS = 0.90
 RECALL_FLOOR_FLOAT16 = 0.90
 RECALL_FLOOR_EXACT_KNN_GRAPH = 0.5
+# int8 rows (the fixture quantized with one global scale), against exact search
+# on those int8 rows, counted with ties (see _tie_aware_recall). The values
+# seen are in the README; the floors are set the same way as the ones above.
+RECALL_FLOOR_INT8 = 0.90
+# int8 search for RERANK_CANDIDATES rows, re-ranked on the float rows, against
+# exact search on the float rows.
+RECALL_FLOOR_INT8_RERANK = 0.90
+RERANK_CANDIDATES = 2 * K
 
 _VIOLATION_KEYS = ("failing", "duplicates", "out_of_range", "non_prefix")
 
@@ -246,6 +254,25 @@ class TestCagraTwoHopSearch(unittest.TestCase):
     ):
         value = cagra_utils.recall(indices.to(torch.int64), truth_indices)
         self.assertGreaterEqual(value, floor, f"recall {value:.4f}")
+
+    def _tie_aware_recall(
+        self, scores: torch.Tensor, truth_scores: torch.Tensor, metric: str
+    ) -> float:
+        """Recall for integer scores, where rows tie: a result counts when its
+        score is at least as good as the k-th exact score, whichever of the
+        tied rows it is. `scores` are the search's own scores, which
+        _check_invariants has compared with the exact values."""
+        kth = truth_scores[:, -1:].to(torch.float64)
+        self.assertTrue(bool(torch.isfinite(kth).all()), "a truth row is not full")
+        s = scores.to(torch.float64)
+        hits = (s <= kth) if metric == "l2" else (s >= kth)
+        return float(hits.to(torch.float64).mean())
+
+    def _int8_fixture(self):
+        """The main fixture as int8: rows and queries with the rows' scale."""
+        rows, scale = cagra_utils.quantize_to_int8(self.rows)
+        queries, _ = cagra_utils.quantize_to_int8(self.queries, scale=scale)
+        return rows, queries
 
     def _small_table(
         self, seed: int, n: int = SMALL_ROWS, dim: int = SMALL_DIM, nq: int = N_QUERIES
@@ -515,6 +542,289 @@ class TestCagraTwoHopSearch(unittest.TestCase):
             atol=2e-2,
         )
 
+    def test_int8(self) -> None:
+        rows, queries = self._int8_fixture()
+        self.assertEqual(rows.dtype, torch.int8)
+        per_query = _random_passes(N_QUERIES, N_ROWS, 0.05, SEED + 20, self.dev)
+        per_query_bitset = _to_bitset(per_query)
+        for metric in ("l2", "inner_product"):
+            truth_scores, _ = cagra_utils.exact_filtered_topk(
+                rows, queries, K, metric, self.passes[0]
+            )
+            # A graph built on the int8 rows, and the fixture's graph, which
+            # was built on the float rows: a graph is only row positions.
+            built = torch.ops.st.cagra_build(rows, metric)
+            self.assertEqual(tuple(built.shape), (N_ROWS, 64))
+            self.assertEqual(built.dtype, torch.int32)
+            graphs = (("int8", built), ("float32", self.graphs[metric]))
+            for built_on, graph in graphs:
+                with self.subTest(metric=metric, graph_built_on=built_on):
+                    scores, indices = _search(
+                        rows, graph, queries, metric, self.bitset, self.zero_index
+                    )
+                    # Scores are the integer sums themselves: every value here
+                    # is below 2^24, so float32 holds it exactly.
+                    self._check_invariants(
+                        scores,
+                        indices,
+                        self.passes[0],
+                        metric,
+                        rows,
+                        queries,
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    self.assertTrue(bool((indices >= 0).all()))
+                    value = self._tie_aware_recall(scores, truth_scores, metric)
+                    self.assertGreaterEqual(
+                        value, RECALL_FLOOR_INT8, f"recall {value:.4f}"
+                    )
+
+            with self.subTest(metric=metric, masks="one per query"):
+                scores, indices = _search(
+                    rows, built, queries, metric, per_query_bitset
+                )
+                self._check_invariants(
+                    scores,
+                    indices,
+                    per_query,
+                    metric,
+                    rows,
+                    queries,
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                per_query_truth, _ = cagra_utils.exact_filtered_topk(
+                    rows, queries, K, metric, per_query
+                )
+                value = self._tie_aware_recall(scores, per_query_truth, metric)
+                self.assertGreaterEqual(value, RECALL_FLOOR_INT8, f"recall {value:.4f}")
+
+        # Fewer than k rows pass: found rows first, then the sentinels.
+        passes, bitset = self._three_row_filter()
+        scores, indices = _search(
+            rows,
+            self.graphs["l2"],
+            queries,
+            "l2",
+            bitset,
+            self.zero_index,
+            invalid_index_value=-7,
+        )
+        valid = self._check_invariants(
+            scores,
+            indices,
+            passes[0],
+            "l2",
+            rows,
+            queries,
+            invalid_index_value=-7,
+            rtol=0.0,
+            atol=0.0,
+        )
+        self.assertLessEqual(int(valid.sum(dim=1).max()), 3)
+        self.assertTrue(bool(((indices == -7).sum(dim=1) >= K - 3).all()))
+
+        # No row passes.
+        empty = torch.zeros_like(self.bitset)
+        scores, indices = _search(
+            rows,
+            self.graphs["inner_product"],
+            queries,
+            "inner_product",
+            empty,
+            self.zero_index,
+        )
+        self.assertTrue(bool((indices == -1).all()))
+        self.assertTrue(bool((scores == -FLT_MAX).all()))
+
+    def test_int8_row_width(self) -> None:
+        # 65 int8 columns are 65-byte rows. 72 columns, the width a float16
+        # table of 65 columns is padded to, are not enough either: int8 rows
+        # need 80.
+        small_rows, small_queries = self._small_table(seed=SEED + 21, dim=65)
+        rows65, scale = cagra_utils.quantize_to_int8(small_rows)
+        queries65, _ = cagra_utils.quantize_to_int8(small_queries, scale=scale)
+        passes = _random_passes(1, SMALL_ROWS, SMALL_PASS_RATE, SEED + 21, self.dev)
+        bitset = _to_bitset(passes)
+        dummy_graph = torch.zeros(SMALL_ROWS, 32, dtype=torch.int32, device=self.dev)
+        for width in (65, 72):
+            with self.subTest(width=width):
+                rows = torch.nn.functional.pad(rows65, (0, width - 65)).contiguous()
+                queries = torch.nn.functional.pad(queries65, (0, width - 65))
+                self._assert_raises_with(
+                    "multiple of 16 bytes",
+                    _search,
+                    rows,
+                    dummy_graph,
+                    queries.contiguous(),
+                    "l2",
+                    bitset,
+                    self.zero_index,
+                )
+                self._assert_raises_with(
+                    "int8: D % 16 == 0", torch.ops.st.cagra_build, rows, "l2", 32, 64
+                )
+        rows = cagra_utils.pad_rows_for_cagra(rows65)
+        queries = cagra_utils.pad_rows_for_cagra(queries65)
+        self.assertEqual(tuple(rows.shape), (SMALL_ROWS, 80))
+        self.assertEqual(tuple(queries.shape), (N_QUERIES, 80))
+        self.assertEqual(rows.dtype, torch.int8)
+        for metric in ("l2", "inner_product"):
+            with self.subTest(metric=metric):
+                graph = torch.ops.st.cagra_build(rows, metric, 32, 64)
+                scores, indices = _search(
+                    rows, graph, queries, metric, bitset, self.zero_index
+                )
+                self._check_invariants(
+                    scores,
+                    indices,
+                    passes[0],
+                    metric,
+                    rows,
+                    queries,
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                # Truth on the unpadded int8 rows: zero columns change no score.
+                truth_scores, _ = cagra_utils.exact_filtered_topk(
+                    rows65, queries65, K, metric, passes[0]
+                )
+                value = self._tie_aware_recall(scores, truth_scores, metric)
+                self.assertGreaterEqual(value, RECALL_FLOOR_INT8, f"recall {value:.4f}")
+
+    def test_int8_validation(self) -> None:
+        rows, queries = self._int8_fixture()
+        graph = self.graphs["l2"]
+
+        def call(embeddings, q):
+            return _search(embeddings, graph, q, "l2", self.bitset, self.zero_index)
+
+        # Rows and queries must have one element type: nothing is cast.
+        self._assert_raises_with(
+            "queries must be contiguous (B, 64) int8", call, rows, self.queries
+        )
+        self._assert_raises_with(
+            "queries must be contiguous (B, 64) int8",
+            call,
+            rows,
+            self.queries.to(torch.float16),
+        )
+        self._assert_raises_with(
+            "queries must be contiguous (B, 64) float32", call, self.rows, queries
+        )
+        self._assert_raises_with(
+            "queries must be contiguous (B, 64) float16",
+            call,
+            self.rows.to(torch.float16),
+            queries,
+        )
+        # Other integer types are not accepted, for rows or for the build.
+        for dtype in (torch.uint8, torch.int16, torch.int32):
+            with self.subTest(dtype=dtype):
+                other = rows.to(dtype)
+                self._assert_raises_with(
+                    "embeddings must be a contiguous 2-D float32, float16 or int8",
+                    call,
+                    other,
+                    queries.to(dtype),
+                )
+                self._assert_raises_with(
+                    "embeddings must be a contiguous 2-D float32, float16 or int8",
+                    torch.ops.st.cagra_build,
+                    other,
+                    "l2",
+                )
+        # The remaining checks are shared with the float types: one of each
+        # kind through the int8 path.
+        self._assert_raises_with(
+            "must be in [1, 32 * max(search_width, ceil(itopk_size / 32))",
+            _search,
+            rows,
+            graph,
+            queries,
+            "l2",
+            self.bitset,
+            self.zero_index,
+            k=ITOPK + 1,
+        )
+        self._assert_raises_with(
+            "queries must be contiguous (B, 64) int8",
+            call,
+            rows,
+            queries[:, :48].contiguous(),
+        )
+        misaligned = torch.empty(N_ROWS * DIM + 1, dtype=torch.int8, device=self.dev)
+        misaligned = misaligned[1:].view(N_ROWS, DIM)
+        misaligned.copy_(rows)
+        self._assert_raises_with("not 16-byte aligned", call, misaligned, queries)
+
+    def test_int8_then_rerank(self) -> None:
+        # The search runs on int8 rows and returns RERANK_CANDIDATES rows; the
+        # separate re-rank step scores them on the float rows and keeps K.
+        rows, queries = self._int8_fixture()
+        for metric in ("l2", "inner_product"):
+            with self.subTest(metric=metric):
+                graph = torch.ops.st.cagra_build(rows, metric)
+                _, candidates = _search(
+                    rows,
+                    graph,
+                    queries,
+                    metric,
+                    self.bitset,
+                    self.zero_index,
+                    k=RERANK_CANDIDATES,
+                )
+                self.assertEqual(
+                    tuple(candidates.shape), (N_QUERIES, RERANK_CANDIDATES)
+                )
+                scores, indices = cagra_utils.rerank_candidates(
+                    self.rows, self.queries, candidates, K, metric
+                )
+                self.assertEqual(scores.dtype, torch.float32)
+                self.assertEqual(indices.dtype, torch.int64)
+                violations = cagra_utils.count_violations(indices, self.passes[0])
+                self.assertFalse(any(violations.values()), violations)
+                # Exactly the best K of the candidates by the float rows.
+                is_candidate = torch.zeros(
+                    (N_QUERIES, N_ROWS), dtype=torch.bool, device=self.dev
+                )
+                is_candidate.scatter_(1, candidates.to(torch.int64), True)
+                want_scores, want_indices = cagra_utils.exact_filtered_topk(
+                    self.rows, self.queries, K, metric, is_candidate
+                )
+                self.assertTrue(
+                    torch.allclose(scores, want_scores, rtol=1e-4, atol=1e-4)
+                )
+                overlap = cagra_utils.recall(indices, want_indices)
+                self.assertGreaterEqual(overlap, 0.999, f"overlap {overlap:.4f}")
+                # Against exact search on the float rows under the same mask.
+                self._assert_recall(
+                    indices, self.truth[metric][1], RECALL_FLOOR_INT8_RERANK
+                )
+
+        # Unfilled candidate slots (three passing rows, 20 slots) are skipped by
+        # the re-rank and its own unfilled slots come last.
+        passes, bitset = self._three_row_filter()
+        _, candidates = _search(
+            rows,
+            self.graphs["l2"],
+            queries,
+            "l2",
+            bitset,
+            self.zero_index,
+            k=RERANK_CANDIDATES,
+        )
+        scores, indices = cagra_utils.rerank_candidates(
+            self.rows, self.queries, candidates, K, "l2"
+        )
+        violations = cagra_utils.count_violations(indices, passes[0])
+        self.assertFalse(any(violations.values()), violations)
+        filled = indices >= 0
+        self.assertTrue(torch.equal(filled.sum(dim=1), (candidates >= 0).sum(dim=1)))
+        self.assertTrue(bool(torch.isinf(scores[~filled]).all()))
+        self.assertTrue(bool(torch.isfinite(scores[filled]).all()))
+
     # ------------------------------------------------------------------
     # Graphs
     # ------------------------------------------------------------------
@@ -633,7 +943,7 @@ class TestCagraTwoHopSearch(unittest.TestCase):
             'metric must be "inner_product" or "l2"', build, rows, "cosine"
         )
         self._assert_raises_with(
-            "embeddings must be a contiguous 2-D float32 or float16 tensor",
+            "embeddings must be a contiguous 2-D float32, float16 or int8 tensor",
             build,
             rows.to(torch.float64),
             "l2",
@@ -692,12 +1002,12 @@ class TestCagraTwoHopSearch(unittest.TestCase):
             (
                 "float64 embeddings",
                 {"embeddings": self.rows.to(torch.float64)},
-                "embeddings must be a contiguous 2-D float32 or float16 tensor",
+                "embeddings must be a contiguous 2-D float32, float16 or int8 tensor",
             ),
             (
                 "non-contiguous embeddings",
                 {"embeddings": self.rows[::2]},
-                "embeddings must be a contiguous 2-D float32 or float16 tensor",
+                "embeddings must be a contiguous 2-D float32, float16 or int8 tensor",
             ),
             (
                 "62-dimension rows",

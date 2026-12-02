@@ -73,6 +73,20 @@ const char* dtype_name(at::ScalarType t) {
   }
 }
 
+// Bytes per element of an accepted table, 0 for every other type.
+int64_t accepted_itemsize(at::ScalarType t) {
+  switch (t) {
+    case at::kFloat:
+      return 4;
+    case at::kHalf:
+      return 2;
+    case at::kChar:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 bool on_device_of(const Tensor& reference, const Tensor& t) {
   return t.is_cuda() && t.get_device() == reference.get_device();
 }
@@ -80,11 +94,12 @@ bool on_device_of(const Tensor& reference, const Tensor& t) {
 // The checks on embeddings, shared by both ops. `op` is the message prefix.
 void check_embeddings(const char* op, const Tensor& embeddings, int64_t min_rows) {
   const at::ScalarType dtype = embeddings.scalar_type();
+  const int64_t itemsize = accepted_itemsize(dtype);
   TORCH_CHECK(
-      (dtype == at::kFloat || dtype == at::kHalf) && embeddings.dim() == 2 &&
-          embeddings.is_contiguous(),
+      itemsize != 0 && embeddings.dim() == 2 && embeddings.is_contiguous(),
       op,
-      ": embeddings must be a contiguous 2-D float32 or float16 tensor (got ",
+      ": embeddings must be a contiguous 2-D float32, float16 or int8 tensor "
+      "(got ",
       dtype_name(dtype),
       ")");
 
@@ -92,7 +107,7 @@ void check_embeddings(const char* op, const Tensor& embeddings, int64_t min_rows
   // a multiple of 16 bytes; other widths are refused by its dataset view or
   // searched one query per kernel launch.
   const int64_t dim = embeddings.size(1);
-  const int64_t row_bytes = dim * (dtype == at::kFloat ? 4 : 2);
+  const int64_t row_bytes = dim * itemsize;
   TORCH_CHECK(
       row_bytes > 0 && row_bytes % 16 == 0,
       op,
@@ -101,8 +116,8 @@ void check_embeddings(const char* op, const Tensor& embeddings, int64_t min_rows
       " gives ",
       row_bytes,
       "-byte rows; cuVS needs a multiple of 16 bytes (float32: D % 4 == 0, "
-      "float16: D % 8 == 0). Zero-pad embeddings and queries, e.g. with "
-      "silvertorch.ops.cagra_utils.pad_rows_for_cagra");
+      "float16: D % 8 == 0, int8: D % 16 == 0). Zero-pad embeddings and "
+      "queries, e.g. with silvertorch.ops.cagra_utils.pad_rows_for_cagra");
 
   // The distance kernels load rows as 16-byte vectors and cuVS checks only the
   // stride, so a misaligned base would fault on the device.
@@ -135,8 +150,15 @@ int32_t parse_metric(const char* op, const std::string& metric) {
 }
 
 int32_t bridge_dtype(const Tensor& embeddings) {
-  return embeddings.scalar_type() == at::kHalf ? ST_CUVS_DTYPE_FLOAT16
-                                               : ST_CUVS_DTYPE_FLOAT32;
+  // check_embeddings has run: only the three accepted types reach this.
+  switch (embeddings.scalar_type()) {
+    case at::kHalf:
+      return ST_CUVS_DTYPE_FLOAT16;
+    case at::kChar:
+      return ST_CUVS_DTYPE_INT8;
+    default:
+      return ST_CUVS_DTYPE_FLOAT32;
+  }
 }
 
 std::tuple<Tensor, Tensor> cagra_two_hop_search_cuda(
@@ -185,7 +207,8 @@ std::tuple<Tensor, Tensor> cagra_two_hop_search_cuda(
       " is outside [1, 224], the range of the MULTI_CTA search");
 
   // Queries need no pointer alignment (the kernel reads them element by
-  // element) but must have the table's width.
+  // element) but must have the table's width and element type: cuVS has no
+  // search of an int8 table with float queries.
   TORCH_CHECK(
       queries.scalar_type() == embeddings.scalar_type() && queries.dim() == 2 &&
           queries.size(1) == dim && queries.is_contiguous(),

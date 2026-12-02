@@ -36,7 +36,20 @@ class CagraTwoHopSearchModuleBuilder:
             .build()
         )
 
-    The embeddings must be in the row order of the filter masks. build() zero-pads
+    An int8 table with a re-rank on the float rows it was quantized from::
+
+        module = (
+            CagraTwoHopSearchModuleBuilder(metric="inner_product")
+            .set_embeddings(int8_rows)
+            .set_rerank(float_rows, candidates=20)   # your count; no default
+            .set_device(torch.device("cuda"))
+            .build()
+        )
+        scores, indices, use_scan = module(int8_queries, 10, mask,
+                                           rerank_queries=float_queries)
+
+    The embeddings (float32, float16 or int8) must be in the row order of the
+    filter masks. build() zero-pads
     the table to the row width cuVS needs (a multiple of 16 bytes) and records the
     original width as the module's query_dim, so the module accepts queries of the
     original width. When no padding or realignment is needed the module's buffer
@@ -61,6 +74,8 @@ class CagraTwoHopSearchModuleBuilder:
         self._scan_below_pass_count: Optional[int] = None
         self._invalid_index_value: int = -1
         self._device: Optional[torch.device] = None
+        self._rerank_embeddings: Optional[torch.Tensor] = None
+        self._rerank_candidates: Optional[int] = None
 
     def set_embeddings(
         self, embeddings: torch.Tensor
@@ -104,6 +119,22 @@ class CagraTwoHopSearchModuleBuilder:
         self._invalid_index_value = value
         return self
 
+    def set_rerank(
+        self, rerank_embeddings: torch.Tensor, candidates: Optional[int] = None
+    ) -> "CagraTwoHopSearchModuleBuilder":
+        """Optional. Turns on the module's re-rank step.
+
+        Args:
+            rerank_embeddings: Full-precision table, float32 or float16 (N, R), in
+                the row order of the embeddings. It is not padded. build() moves it
+                to the device given with set_device.
+            candidates: Rows searched per query before the re-rank; None means k.
+                The caller's choice: no default count is claimed.
+        """
+        self._rerank_embeddings = rerank_embeddings
+        self._rerank_candidates = candidates
+        return self
+
     def set_device(self, device: torch.device) -> "CagraTwoHopSearchModuleBuilder":
         self._device = device
         return self
@@ -117,9 +148,10 @@ class CagraTwoHopSearchModuleBuilder:
         if embeddings.dim() != 2 or embeddings.dtype not in (
             torch.float32,
             torch.float16,
+            torch.int8,
         ):
             raise ValueError(
-                "embeddings must be a 2-D float32 or float16 tensor "
+                "embeddings must be a 2-D float32, float16 or int8 tensor "
                 f"(got {tuple(embeddings.shape)}, {embeddings.dtype})"
             )
         num_rows = embeddings.size(0)
@@ -127,6 +159,26 @@ class CagraTwoHopSearchModuleBuilder:
             raise ValueError(
                 f"embeddings must have between 1 and 2^31 - 1 rows (got {num_rows})"
             )
+
+        rerank_embeddings = self._rerank_embeddings
+        if rerank_embeddings is not None:
+            if (
+                rerank_embeddings.dim() != 2
+                or rerank_embeddings.dtype not in (torch.float32, torch.float16)
+                or rerank_embeddings.size(0) != num_rows
+            ):
+                raise ValueError(
+                    "the re-rank table must be a float32 or float16 tensor of shape "
+                    f"({num_rows}, R) (got {tuple(rerank_embeddings.shape)}, "
+                    f"{rerank_embeddings.dtype})"
+                )
+            if self._rerank_candidates is not None and self._rerank_candidates < 1:
+                raise ValueError(
+                    "the re-rank candidate count must be positive or None "
+                    f"(got {self._rerank_candidates})"
+                )
+            if self._device is not None:
+                rerank_embeddings = rerank_embeddings.to(self._device)
 
         # Device first, padding second: the alignment rule applies to the memory the
         # search will read.
@@ -162,9 +214,14 @@ class CagraTwoHopSearchModuleBuilder:
             scan_below_pass_count=self._scan_below_pass_count,
             query_dim=query_dim,
             invalid_index_value=self._invalid_index_value,
+            rerank_candidates=(
+                self._rerank_candidates if rerank_embeddings is not None else None
+            ),
         )
         module.set_embeddings(embeddings)
         module.set_graph(graph)
+        if rerank_embeddings is not None:
+            module.set_rerank_embeddings(rerank_embeddings)
         return module
 
     @staticmethod

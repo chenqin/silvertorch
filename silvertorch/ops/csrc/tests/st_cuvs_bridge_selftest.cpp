@@ -32,8 +32,11 @@
 //
 // The first command uses the flags, defines and include order of setup.py's bridge compile, with
 // -shared in place of -c; -Wl,--no-undefined makes it the link check of every cuVS symbol the
-// bridge needs (including the float16 build and search overloads). The program prints
+// bridge needs (including the float16 and int8 build and search overloads). The program prints
 // ST_CUVS_BRIDGE_SELFTEST_PASS and returns 0 when every check holds.
+//
+// dim must be a multiple of 8. The int8 cases need 16-byte rows, dim % 16 == 0: at any other
+// dim they are skipped and the program says so.
 #include "st_cuvs_bridge.h"
 
 #include <cuda_runtime.h>
@@ -150,7 +153,22 @@ struct config {
 };
 
 const char* metric_name(int metric) { return metric == ST_CUVS_METRIC_L2 ? "l2" : "inner_product"; }
-const char* dtype_name(int dtype) { return dtype == ST_CUVS_DTYPE_FLOAT16 ? "float16" : "float32"; }
+const char* dtype_name(int dtype)
+{
+  if (dtype == ST_CUVS_DTYPE_INT8) { return "int8"; }
+  return dtype == ST_CUVS_DTYPE_FLOAT16 ? "float16" : "float32";
+}
+
+// The int8 cases quantize the float data with one fixed scale for rows and queries (round to
+// nearest, clamped to [-127, 127]). It only has to give the search integer rows that keep the
+// clusters apart; it is not a statement about how a table should be quantized.
+constexpr float kInt8Scale = 40.0f;
+
+int8_t quantize_int8(float f)
+{
+  const float v = std::nearbyint(f * kInt8Scale);
+  return int8_t(std::max(-127.0f, std::min(127.0f, v)));
+}
 
 // Argument errors must be reported as a code and a message, never by a crash or an exception.
 bool check_argument_errors(const config& c)
@@ -264,13 +282,31 @@ bool run_case(const config& c,
   const int64_t n = c.n, dim = c.dim, nq = c.nq, k = c.k;
   const int64_t words = (n + 31) / 32;
   const bool is_half  = dtype == ST_CUVS_DTYPE_FLOAT16;
+  const bool is_int8  = dtype == ST_CUVS_DTYPE_INT8;
   const bool is_l2    = metric == ST_CUVS_METRIC_L2;
   std::printf("selftest: ---- %s %s\n", dtype_name(dtype), metric_name(metric));
 
-  // `rows` and `queries` hold the values as the device sees them (rounded for float16), so the
-  // host reference is exact for both element types.
+  // `rows` and `queries` hold the values as the device sees them (rounded for float16, the
+  // quantized integers for int8), so the host reference is exact for every element type.
   std::vector<float> rows = base_rows, queries = base_queries;
   std::vector<uint16_t> rows_h, queries_h;
+  std::vector<int8_t> rows_b, queries_b;
+  if (is_int8) {
+    rows_b.resize(rows.size());
+    queries_b.resize(queries.size());
+    int64_t clamped = 0;
+    for (size_t i = 0; i < rows.size(); i++) {
+      rows_b[i] = quantize_int8(rows[i]);
+      rows[i]   = float(rows_b[i]);
+      if (rows_b[i] == 127 || rows_b[i] == -127) { clamped++; }
+    }
+    for (size_t i = 0; i < queries.size(); i++) {
+      queries_b[i] = quantize_int8(queries[i]);
+      queries[i]   = float(queries_b[i]);
+    }
+    std::printf("selftest: int8 rows = round(%g * x), %lld of %lld values at +-127\n",
+                double(kInt8Scale), (long long)clamped, (long long)rows.size());
+  }
   if (is_half) {
     rows_h.resize(rows.size());
     queries_h.resize(queries.size());
@@ -283,9 +319,16 @@ bool run_case(const config& c,
       queries[i]   = half_bits_to_float(queries_h[i]);
     }
   }
-  const size_t item         = is_half ? sizeof(uint16_t) : sizeof(float);
-  const void* host_rows     = is_half ? static_cast<const void*>(rows_h.data()) : rows.data();
-  const void* host_queries  = is_half ? static_cast<const void*>(queries_h.data()) : queries.data();
+  const size_t item        = is_int8 ? sizeof(int8_t) : is_half ? sizeof(uint16_t) : sizeof(float);
+  const void* host_rows    = rows.data();
+  const void* host_queries = queries.data();
+  if (is_half) {
+    host_rows    = rows_h.data();
+    host_queries = queries_h.data();
+  } else if (is_int8) {
+    host_rows    = rows_b.data();
+    host_queries = queries_b.data();
+  }
   const size_t graph_bytes  = size_t(n) * size_t(c.degree) * sizeof(uint32_t);
   const size_t filter_bytes = filters.size() * sizeof(uint32_t);
 
@@ -383,7 +426,10 @@ bool run_case(const config& c,
   s.max_iterations       = 0;
   s.num_random_samplings = 1;
 
-  const double dist_tol = is_half ? 2e-2 : 1e-3;
+  // int8: the bridge returns the integer sum as float32. Every sum of this program is an
+  // integer below 2^24 in magnitude when dim <= 256, which float32 holds exactly, so the
+  // tolerance is zero: the returned value must be the exact integer.
+  const double dist_tol = is_int8 ? 0.0 : is_half ? 2e-2 : 1e-3;
   std::vector<uint32_t> ids(size_t(nq * k));
   std::vector<float> dist(size_t(nq * k));
   std::vector<int64_t> filter_of(size_t(nq), 0);
@@ -489,7 +535,7 @@ int main(int argc, char** argv)
     return 2;
   }
   if (c.dim <= 0 || c.dim % 8 != 0) {
-    // 16-byte rows for both element types: float32 needs dim % 4 == 0, float16 dim % 8 == 0.
+    // 16-byte rows for the float types: float32 needs dim % 4 == 0, float16 dim % 8 == 0.
     std::fprintf(stderr, "dim must be a positive multiple of 8\n");
     return 2;
   }
@@ -541,7 +587,12 @@ int main(int argc, char** argv)
   }
 
   bool ok = check_argument_errors(c);
-  for (int dtype : {ST_CUVS_DTYPE_FLOAT32, ST_CUVS_DTYPE_FLOAT16}) {
+  for (int dtype : {ST_CUVS_DTYPE_FLOAT32, ST_CUVS_DTYPE_FLOAT16, ST_CUVS_DTYPE_INT8}) {
+    if (dtype == ST_CUVS_DTYPE_INT8 && c.dim % 16 != 0) {
+      std::printf("selftest: ---- int8 SKIPPED: dim %lld is not a multiple of 16\n",
+                  (long long)c.dim);
+      continue;
+    }
     for (int metric : {ST_CUVS_METRIC_L2, ST_CUVS_METRIC_INNER_PRODUCT}) {
       if (!run_case(c, dtype, metric, rows, queries, filters)) { ok = false; }
     }
