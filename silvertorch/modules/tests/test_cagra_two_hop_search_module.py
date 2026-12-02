@@ -275,7 +275,7 @@ class TestCagraTwoHopSearchModule(unittest.TestCase):
         if LOAD_ERROR is not None:
             self.fail(LOAD_ERROR)
         if not HAS_CUVS:
-            self.skipTest("built without SILVERTORCH_CUVS_PREFIX")
+            self.skipTest("built without SILVERTORCH_WITH_CUVS=1")
 
         device = torch.device("cuda")
         num_rows, dim, num_queries, k = 200_000, 64, 64, 10

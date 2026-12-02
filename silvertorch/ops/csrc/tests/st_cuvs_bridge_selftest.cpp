@@ -6,8 +6,9 @@
 // a problem of loading them next to torch. It is not built by setup.py and not collected by
 // pytest.
 //
-// Build and run from silvertorch/ops/csrc, with P = cuVS install prefix, CU = CUDA toolkit root
-// and OUT = a scratch directory:
+// Build and run from silvertorch/ops/csrc after a build with SILVERTORCH_WITH_CUVS=1, with
+// P = build/cuvs/prefix of the repository (the cuVS that setup.py built and installed there, as
+// an absolute path), CU = CUDA toolkit root and OUT = a scratch directory:
 //
 //   g++ -x c++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden -fvisibility-inlines-hidden -Wall \
 //     -DRAFT_SYSTEM_LITTLE_ENDIAN=1 -DRAFT_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_INFO \

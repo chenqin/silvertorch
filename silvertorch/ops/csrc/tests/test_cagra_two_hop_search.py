@@ -4,7 +4,7 @@
 
 """Tests for cagra_two_hop_search and cagra_build (the optional cuVS extension).
 
-The whole class needs CUDA and a build with SILVERTORCH_CUVS_PREFIX; it skips
+The whole class needs CUDA and a build with SILVERTORCH_WITH_CUVS=1; it skips
 otherwise. An extension that was built but does not load is an error, not a
 skip. The search is approximate and its results vary from run to run, so
 no test compares ids or recall for equality: every test checks invariants
@@ -117,12 +117,12 @@ class TestCagraTwoHopSearch(unittest.TestCase):
         # body, so an ungated fixture would error on a default build.
         if not HAS_CUDA:
             raise unittest.SkipTest("CUDA not available")
-        # Built but not loadable (a moved cuVS prefix, an undefined symbol) is a
+        # Built but not loadable (a missing cuVS library, an undefined symbol) is a
         # broken build: it must not pass as "not built".
         if LOAD_ERROR is not None:
             raise RuntimeError(LOAD_ERROR)
         if not HAS_CUVS:
-            raise unittest.SkipTest("built without SILVERTORCH_CUVS_PREFIX")
+            raise unittest.SkipTest("built without SILVERTORCH_WITH_CUVS=1")
 
         cls.dev = torch.device("cuda")
         cls.rows, cls.queries = cagra_utils.make_clustered_data(

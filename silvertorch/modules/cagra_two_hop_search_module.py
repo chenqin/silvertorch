@@ -20,7 +20,7 @@ class CagraTwoHopSearchModule(nn.Module):
     bloom_index_search_batch with return_bool_mask=False). Mask bit i and the returned
     indices are row positions: table, graph and masks must share one row order.
 
-    The search needs the optional cuVS extension (built with SILVERTORCH_CUVS_PREFIX)
+    The search needs the optional cuVS extension (built with SILVERTORCH_WITH_CUVS=1)
     and CUDA buffers. Construction and import work on every build; forward raises
     RuntimeError when the extension is absent.
 

@@ -280,10 +280,11 @@ This section describes an experimental addition that exists only in the fork
 [chenqin/silvertorch](https://github.com/chenqin/silvertorch). It is not part
 of `meta-recsys/silvertorch` or of the `silvertorch` package on PyPI, and the
 contacts at the top of this file do not maintain it. To use it, clone the
-fork, check out its `cuvs-two-hop` branch and build from that checkout
-(`pip install --no-build-isolation -e .`, as under "Installation" above);
-`pip install silvertorch` and the upstream repository do not contain these
-files. Questions about it belong to the fork.
+`cuvs-two-hop` branch of the fork and build from that checkout, with the
+commands of "Build switch" below. The `git clone` command under
+"Installation" above fetches the upstream repository, which does not contain
+these files, and neither does `pip install silvertorch`. Questions about it
+belong to the fork.
 
 ### 1. What it is
 
@@ -309,99 +310,212 @@ and load them with `torch.save` / `torch.load`.
 
 ### 2. Build switch
 
+After steps 2.1 to 2.3 of "Installation" above (`CUDA_HOME`, torch, ninja):
+
 ```bash
-# Adjust the path to your cuVS install prefix.
-SILVERTORCH_CUVS_PREFIX=/path/to/cuvs-prefix pip install --no-build-isolation -e .
+git clone --branch cuvs-two-hop --recurse-submodules \
+    https://github.com/chenqin/silvertorch.git
+cd silvertorch
+# 10.0 is the architecture of the GPUs this was tested on (B200): put your own.
+TORCH_CUDA_ARCH_LIST=10.0 SILVERTORCH_WITH_CUVS=1 \
+    pip install --no-build-isolation -e .
 ```
 
-- **The cuVS build.** The extension needs two search parameters,
-  `cagra::search_params::filter_expansion` (`PASSING_TWO_HOP`) and
-  `cagra::search_params::query_bitsets`. They exist in the fork
+With the switch the build compiles cuVS itself, from the git submodule
+`third_party/cuvs`, and then the extension against it. There is nothing to
+build or install beforehand, and no path to a cuVS installation to pass.
+`SILVERTORCH_CUVS_PREFIX`, the variable of earlier revisions of this branch
+that named a prebuilt cuVS, is gone: the build stops when it is set.
+
+The switch is on for `1`, `on`, `true` and `yes`, off for `0`, `off`,
+`false`, `no`, an empty value and when it is not set; any other value stops
+the build. Name the architecture as above (or with
+`SILVERTORCH_CUVS_CUDA_ARCH`, below): that is what was built and tested.
+Without either variable cuVS is compiled for the GPUs that the build sees,
+and for seven architectures, several times the work, when it sees none (a
+container without a GPU); that route was configured but never built.
+
+- **The cuVS sources.** The submodule is the fork
   [chenqin/cuvs](https://github.com/chenqin/cuvs) at commit
-  `f033c029d522334db9eac400cc19d58463d1a523` (cuVS version 27.02.00), which
-  also changes the MULTI_CTA search kernels. `NVIDIA/cuvs` `main` did not
-  have the two parameters at its commit `99f8f00e` (2026-11-24). With a cuVS
-  that lacks them the build stops and names the missing parameter. Every
-  build, test and number in this section used that fork commit.
-- **The prefix.** The build checks for `include/cuvs/neighbors/cagra.hpp`,
-  `include/rapids/libcudacxx` and `lib/libcuvs.so`, and links `libcuvs.so`,
-  `librmm.so` and `librapids_logger.so` from `<prefix>/lib`. `cmake --install`
-  of cuVS alone does not produce this layout: see "Building the cuVS prefix"
-  below.
-- cuVS and PyTorch must be built against the same CUDA major version, and
-  `CUDA_HOME` must be set (the extension needs the CUDA build).
-- A host compiler with C++20 is needed for one file; it is taken from `CXX`
-  (default `g++`).
+  `f033c029d522334db9eac400cc19d58463d1a523` (cuVS version 27.02.00). The
+  extension needs two search parameters that exist there,
+  `cagra::search_params::filter_expansion` (`PASSING_TWO_HOP`) and
+  `cagra::search_params::query_bitsets`; the commit also changes the
+  MULTI_CTA search kernels. `NVIDIA/cuvs` `main` did not have the two
+  parameters at its commit `99f8f00e` (2026-11-24). Every build, test and
+  number in this section used that fork commit. Fetch the submodule with
+  `git submodule update --init third_party/cuvs` (or clone with
+  `--recurse-submodules`). When the directory is empty in a git clone, the
+  build runs that command itself. Outside a git clone (a source archive, a
+  copy without `.git`) it cannot, and stops with a sentence. In a git clone
+  the build also stops when the submodule is checked out at another commit
+  than the one this repository records, as after a `git pull` that moved
+  the pin without a `git submodule update`;
+  `SILVERTORCH_CUVS_ANY_COMMIT=1` builds the commit that is checked out
+  instead. An edit of the files without a commit is not stopped: it is
+  built.
+- **Tools, only with the switch.** cmake 4.3 or later and ninja on `PATH`
+  (checked before the cuVS build starts), git for the submodule, a host
+  compiler with C++20 (cmake's usual choice for cuVS; `CXX`, default `g++`,
+  for the one cuVS file of the extension), and network access: the cuVS
+  configure step downloads its dependencies (rapids-cmake, RAFT, RMM, kvikio,
+  CCCL and others). The configure step also looks for OpenMP in the host
+  compiler and for cuFile in the CUDA toolkit. Both were found in the tested
+  environment (gcc 13.3 and the CUDA 12.8.1 development toolkit); a machine
+  without them was not tried.
+- **CUDA.** torch must find the CUDA toolkit: `CUDA_HOME` is set, or `nvcc`
+  is on `PATH`, or the toolkit is in `/usr/local/cuda` (the extension needs
+  the CUDA build). cuVS is compiled with that toolkit's `nvcc`, so cuVS and
+  PyTorch must use the same CUDA major version.
+- **GPU architecture of the cuVS build** (`CMAKE_CUDA_ARCHITECTURES`), first
+  match:
+  1. `SILVERTORCH_CUVS_CUDA_ARCH`, passed on as it is (for example
+     `100-real`, or `90-real;100-real`);
+  2. the entries of `TORCH_CUDA_ARCH_LIST`, the variable that sets the
+     architectures of the extensions themselves: `10.0` becomes `100-real`,
+     `9.0+PTX` becomes `90`. An entry that is a name stops the build and
+     asks for the first variable;
+  3. `NATIVE`: the architectures of the GPUs that the build sees. A build
+     that sees no GPU (a container without one) then compiles cuVS for
+     seven architectures instead of one.
+- **Jobs.** `MAX_JOBS` limits the parallel jobs of the cuVS build, as it
+  does for the extensions; without it ninja uses every core.
+- **Time and space.** cuVS is 5288 build steps for one architecture. On the
+  machine of "What was tested" below (224 cores, `MAX_JOBS=96`) the cuVS
+  part (download, configure, build and install) took 329 s when it was the
+  only cuVS build on the machine, and 417 s of a first build of 491 s while a
+  second cuVS build ran beside it. A machine with fewer cores takes
+  correspondingly longer; set `MAX_JOBS` to what its memory allows (the
+  memory per job was not measured). The cuVS build tree is 1.5 GB and its
+  install 0.2 GB, both under `build/cuvs`; the package gains about 140 MB
+  of libraries.
+
+What the build does, in order (all of it in `setup.py`):
+
+1. Configures cuVS with cmake and ninja in `build/cuvs/build`: a Release
+   build of `libcuvs.so` alone (no tests, benchmarks, multi-GPU algorithms or
+   static library), with `-Wno-error=maybe-uninitialized` because an earlier
+   build of the fork with gcc 13.3 had stopped on that warning.
+2. Builds it and installs it in `build/cuvs/prefix`: cuVS, then every
+   dependency its build fetched (the first step does not install them), then
+   the CCCL headers cuVS was compiled with (thrust, cub, libcudacxx), which
+   no install step copies.
+3. Compiles the one cuVS file of the extension against that prefix and links
+   `silvertorch._C_cuvs`.
+4. Copies `libcuvs.so`, `librmm.so`, `librapids_logger.so` and
+   `libkvikio.so` into the package, as `silvertorch/_cuvs_libs/`. The
+   extension looks for them there, relative to its own file
+   (`RUNPATH $ORIGIN/_cuvs_libs`), and they look for each other in their own
+   directory (`RUNPATH $ORIGIN`, set by their cmake install). Nothing at run
+   time points into `build/`: the installed package works after the build
+   directory is removed. The CUDA libraries that `libcuvs.so` needs
+   (cuBLAS, cuSOLVER, cuSPARSE, nvJitLink, NVRTC) are not copied; they come
+   from the CUDA installation or from torch's wheels, as before.
+
+**Pinned dependencies.** cuVS at this commit asks for rapids-cmake, RAFT,
+RMM and kvikio by branch (`main`), so an unpinned build gets whatever those
+branches hold that day and may not compile. This build pins them:
+`third_party/cuvs_pinned_versions.json` is the file that rapids-cmake wrote
+for the build this section was first tested with, and it is passed back as
+`RAPIDS_CMAKE_CPM_OVERRIDE_VERSION_FILE`; rapids-cmake itself, which that
+file cannot hold, is pinned with `rapids-cmake-sha`. The commits: rapids-cmake
+`5489a8cd`, RAFT `d107c555`, RMM `3762e0bd`, kvikio `6d1effdb`, CCCL 3.7.0
+(`37f7afdf`), and the ten smaller packages in the file. Each configure
+writes the commits it resolved to into
+`build/cuvs/build/pinned_versions.json`. To move a pin, edit the JSON file
+(or `RAPIDS_CMAKE_COMMIT` in `setup.py`). Both are part of what the build
+compares (see "Rebuilding"), so the next build is meant to build cuVS again
+in an empty build tree; a build after a moved pin was not run.
 
 **What was tested.** One GPU configuration: NVIDIA B200 GPUs
 (`TORCH_CUDA_ARCH_LIST=10.0`), CUDA 12.8.1, torch 2.8.0+cu128, Python 3.12,
-gcc 13.3 and the cuVS commit above. Both variants (with and without the
-variable) were built there with `python setup.py build_ext --inplace`, and
-the test suite was run on one device and, for the cuVS variant, on two. The
-`pip install` command above was run once in a container, with `--prefix`
-and `--no-deps` added because its site-packages directory was read-only,
-and a non-editable `pip install --target` with the variable was run too.
-The default extension was also built without CUDA (macOS arm64, Python 3.9,
-torch 2.8.0): the CPU tests pass there and the CUDA tests skip. Not run:
-other GPU models and architectures, the other rows of the tested matrix
-above (the matrix was not re-run for this tree, whose default extension
-contains a new op with a CUDA kernel), and more than two devices.
+gcc 13.3, cmake 4.4.5, ninja 1.13.2 and the cuVS commit above.
 
-**Building the cuVS prefix.** These are the steps that produced the prefix
-used here, condensed from the scripts that ran; they were not run again in
-this form. Toolchain: the CUDA 12.8.1 toolkit, gcc 13.3, cmake 4.4 (the fork
-needs cmake 4.3 or later) and ninja.
+The test suite below is this command; the counts are its output:
 
 ```bash
-git clone https://github.com/chenqin/cuvs.git
-git -C cuvs checkout f033c029d522334db9eac400cc19d58463d1a523
-P=/path/to/cuvs-prefix
-
-cmake -S cuvs/cpp -B cuvs-build -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$P" -DCMAKE_INSTALL_LIBDIR=lib \
-    -DCMAKE_FIND_USE_INSTALL_PREFIX=OFF \
-    -DCMAKE_CUDA_ARCHITECTURES=100-real \
-    -DBUILD_TESTS=OFF -DBUILD_C_TESTS=OFF -DBUILD_CUVS_BENCH=OFF \
-    -DBUILD_MNMG_TESTS=OFF -DBUILD_MG_ALGOS=OFF \
-    -DBUILD_C_LIBRARY=ON -DCUVS_COMPILE_DYNAMIC_ONLY=ON \
-    -DCUDA_STATIC_MATH_LIBRARIES=OFF -DCUVS_STATIC_RAPIDS_LIBRARIES=OFF \
-    -DDETECT_CONDA_ENV=OFF -DDISABLE_DEPRECATION_WARNINGS=ON \
-    -DCMAKE_CXX_FLAGS="-Wno-error=maybe-uninitialized" \
-    -DCMAKE_CUDA_FLAGS="-Xcompiler=-Wno-error=maybe-uninitialized"
-cmake --build cuvs-build
-
-# cuVS itself, then every dependency its build fetched (RAFT, RMM,
-# rapids_logger, ...): the first command does not install them.
-cmake --install cuvs-build --prefix "$P"
-for d in cuvs-build/_deps/*-build; do
-    if [ -f "$d/cmake_install.cmake" ]; then cmake --install "$d" --prefix "$P"; fi
-done
-
-# The CCCL headers that cuVS was compiled with (thrust, cub, libcudacxx) are
-# installed by none of the above. Copy them to where the extension's build
-# looks for them.
-CCCL=$(grep -E '^CCCL_SOURCE_DIR:' cuvs-build/CMakeCache.txt | cut -d= -f2)
-mkdir -p "$P/include/rapids/libcudacxx"
-cp -a "$CCCL/thrust/thrust" "$CCCL/cub/cub" "$P/include/rapids/"
-cp -a "$CCCL/libcudacxx/include/cuda" "$CCCL/libcudacxx/include/nv" \
-    "$P/include/rapids/libcudacxx/"
+python -m pytest silvertorch/ -q -p no:cacheprovider \
+    --ignore=silvertorch/ops/csrc/tests/test_is_topk.py \
+    --ignore=silvertorch/ops/csrc/tests/test_fresh_index_post_processing.py \
+    --ignore=silvertorch/ops/csrc/tests/test_bloom_search_integration.py
 ```
 
-- `CMAKE_CUDA_ARCHITECTURES=100-real` is the architecture of a B200: set
-  your GPU's. `CMAKE_INSTALL_LIBDIR=lib` matters, because the extension's
-  build looks in `<prefix>/lib` and not in `lib64`. The two
-  `-Wno-error=maybe-uninitialized` flags were set because an earlier build
-  of the fork with gcc 13.3 had stopped on that warning; this build was not
-  tried without them.
-- The prefix then holds `lib/{libcuvs.so, librmm.so, librapids_logger.so,
-  libkvikio.so}` and `include/{cuvs, raft, rmm, rapids_logger,
-  rapids/{thrust, cub, libcudacxx/{cuda, nv}}}`, among others.
-- The fork's build fetches rapids-cmake, RAFT, RMM and kvikio from their
-  `main` branches at configure time, so a later build gets other commits
-  and may not compile. The build used here resolved to rapids-cmake
-  `5489a8cd`, RAFT `d107c555`, RMM `3762e0bd`, kvikio `6d1effdb` and
-  CCCL 3.7.0 (`37f7afdf`).
+The three files are left out because pytest cannot collect them in this
+repository, with or without this section's changes: two have a syntax error
+and the third loads a library from a path that is not in the tree. A plain
+`pytest silvertorch/` stops with those three collection errors and runs
+nothing.
+
+All of the following was run for this revision of the build, in trees in
+which nothing of an earlier build was present, except where a line says
+otherwise:
+
+- Without the switch, in a container without network access:
+  `python setup.py build_ext --inplace` and the suite on one device
+  (118 passed, 21 skipped: the tests that need the cuVS extension).
+- With the switch: `TORCH_CUDA_ARCH_LIST=10.0 MAX_JOBS=96 python setup.py
+  build_ext --inplace`, which built cuVS and both extensions; the suite on
+  one device (138 passed, 1 skipped, which needs two devices) and on two
+  (139 passed); and the torch-free self-test of the cuVS file
+  (`st_cuvs_bridge_selftest.cpp`), built against `build/cuvs/prefix`. The
+  dependency commits that the configure step wrote were the pinned ones.
+  The cuVS sources of this tree were a copy of the submodule commit without
+  git metadata.
+- A second build in that tree: cuVS not rebuilt (no cmake run,
+  `libcuvs.so` untouched).
+- In that tree, a non-editable `pip install --target` with the switch
+  (cuVS not rebuilt). Then `build/` was removed: with `LD_LIBRARY_PATH`
+  unset the installed package loads the four libraries from its own
+  `_cuvs_libs/` and passes the op and module tests, run from a directory
+  outside the tree (48 passed, 2 skipped: two devices, and a test that
+  looks for `setup.py`).
+- In that tree, before `build/` was removed, the same `pip install
+  --target` without the switch: the package has neither the cuVS extension
+  nor the libraries, and `HAS_CUVS` is `False`.
+- The editable install of the command block above, in a fresh git clone
+  whose submodule directory was empty (`--prefix` and `--no-deps` added
+  because the container's site-packages directory was read-only): the build
+  fetched the submodule at the pinned commit (one commit deep), built cuVS,
+  and put the extension and `_cuvs_libs/` into the source tree. The import
+  through the editable install was checked only after the further builds of
+  the next line, which rebuilt those files in place: it loads the libraries
+  from the tree's `_cuvs_libs/` and builds a graph. The clone was
+  made from a local copy of this repository with the same `.gitmodules` and
+  submodule commit, not from GitHub; the submodule came from GitHub.
+- In that clone: a second build with the interpreter spelled `python3`
+  (cuVS not rebuilt); the submodule moved to another commit with the same
+  files (the build stops, and with `SILVERTORCH_CUVS_ANY_COMMIT=1` goes on
+  without rebuilding cuVS); then a build with
+  `SILVERTORCH_CUVS_CUDA_ARCH=100a-real`, another configure command: the
+  cuVS build tree was removed and all 5288 steps ran again, and the suite
+  on one device passed with that build (138 passed, 1 skipped). After that,
+  a build with `--force` (cuVS not rebuilt), and an edit of one cuVS source
+  file without a commit and its revert: each time one object was recompiled
+  and two libraries relinked, and the suite passed again afterwards.
+- The builds that must stop, each with its sentence: with
+  `SILVERTORCH_CUVS_PREFIX` set; with a switch value that is not
+  understood; with an empty submodule outside a git clone; without the pin
+  file; without cmake, with a cmake that reports 3.28, and without ninja;
+  with a cmake that fails; with a name in `TORCH_CUDA_ARCH_LIST`.
+
+Configured but not built, with the cmake command of an earlier version of
+this build code run by hand (the same options): `NATIVE`, which resolved to
+`100a-real` with a B200 visible and to seven architectures without a GPU;
+and a pin file with another kvikio commit, which the configure step
+followed.
+
+Not run for this revision: the `git clone` command above against GitHub
+(it needs this revision to be on the branch); a build with a `+PTX` entry
+or with `NATIVE`; a rebuild after a moved pin; the benchmarks and the
+examples of the sections below (their figures were measured with the
+earlier revision, in which the same cuVS commit with the same dependency
+commits was built by hand outside `setup.py`); a build of the extensions
+without ninja; a build without CUDA (the earlier revision's default
+extension was built on macOS arm64, Python 3.9, torch 2.8.0, where the CPU
+tests pass and the CUDA tests skip); a Python environment with RAPIDS
+wheels installed, whose CMake packages cuVS would add to its search path;
+other GPU models and architectures; more than two devices; and the other
+rows of the tested matrix above.
 
 Verify:
 
@@ -410,26 +524,44 @@ from silvertorch.ops._load_cuvs_ops import HAS_CUVS, LOAD_ERROR
 print(HAS_CUVS, LOAD_ERROR)   # True None
 ```
 
-Without the variable only the default extension `silvertorch._C` is built,
+Without the switch only the default extension `silvertorch._C` is built,
 which now also contains `filtering_bit_mask_to_bitset`; no cuVS code is
-compiled or linked. `HAS_CUVS` is `False`, `cagra_build` and
-`cagra_two_hop_search` are not registered, and the cuVS tests skip. The
-module classes and `cagra_utils` are there on every build.
+fetched, compiled or linked, and neither cmake nor the network is needed.
+`HAS_CUVS` is `False`, `cagra_build` and `cagra_two_hop_search` are not
+registered, and the cuVS tests skip. The module classes and `cagra_utils`
+are there on every build.
 
 Rebuilding:
 
-- A rebuild with the variable set notices a changed prefix (another path, or
-  the same path with a rebuilt `libcuvs.so`, `cuvs/version_config.h` or
-  `cuvs/neighbors/cagra.hpp`), a changed `CXX` and changed compile flags: the
-  cuVS file is recompiled and `silvertorch._C_cuvs` relinked. Other header
-  changes inside the prefix are not tracked; use `build_ext --force` after
-  one. This tracking decides only in a build without ninja: with ninja
-  (torch's default when it is installed) every build recompiles the cuVS file
-  and relinks both extensions, changed or not.
-- A rebuild without the variable does not remove an extension built earlier.
-  A leftover `silvertorch/_C_cuvs*.so` (in the source tree after an in-place
-  build, or under `build/`) is still imported, and `HAS_CUVS` stays `True`.
-  Delete those files and `build/` to switch the extension off.
+- cuVS is not rebuilt by a later build. A stamp (`build/cuvs/cuvs.stamp`)
+  records a digest of the cuVS source files that are compiled, the pin
+  file, the configure command and the Python environment (`sys.prefix`);
+  while they are the same the build prints "cuVS ... is up to date: not
+  rebuilt" and runs no cmake. `--force` does not rebuild cuVS either. A
+  change of the sources (another submodule commit, an edit under
+  `third_party/cuvs`) builds again in the same build tree, where ninja
+  recompiles what changed. A change of the configure command, of the pins
+  or of the Python environment removes the cuVS build tree and builds all
+  of cuVS again: another architecture or CUDA toolkit, a moved pin, another
+  virtual environment, and also a checkout that was moved, because the
+  command holds absolute paths. `MAX_JOBS` is not part of the stamp.
+  Removing `build/` removes the cuVS build with it: the next build with
+  the switch starts from nothing.
+- What the stamp does not see: the host compiler (`CC`, `CXX`), the cmake
+  version, and other environment variables that cmake reads. After such a
+  change remove `build/cuvs` and build again.
+- The extensions themselves are rebuilt as before: with ninja (torch's
+  default when it is installed) every build recompiles the cuVS file of the
+  extension and relinks both extensions, changed or not; without ninja a
+  second stamp decides, which notices a rebuilt cuVS, a changed `CXX` and
+  changed compile flags.
+- A build without the switch after one with it, in the same tree, removes
+  the cuVS extension and `_cuvs_libs/` from the build directory
+  (`build/lib*/silvertorch/`), so a wheel or a non-editable install made
+  then does not contain them. It does not touch the source tree: after an
+  in-place or editable build, a leftover `silvertorch/_C_cuvs*.so` is still
+  imported there and `HAS_CUVS` stays `True`. Delete that file and
+  `silvertorch/_cuvs_libs/` to switch the extension off.
 
 ### 3. Usage example (ops)
 
@@ -631,6 +763,10 @@ other stream must be complete before the call, as for any torch op.
 
 ### 6. Known limits
 
+The timings and recall figures quoted in this section were measured with
+the earlier revision of this branch (cuVS built by hand outside `setup.py`,
+same commits); see "What was tested".
+
 - The search is approximate and not deterministic: results vary from run to
   run. About ±0.005 recall was seen in the tests and benchmark runs here;
   that is an observation on those data sets, not a bound.
@@ -702,6 +838,11 @@ under the same masks, and recall and latency per pass-rate bucket, which is
 the data for choosing `scan_below_pass_count`. `--help` lists every option;
 `--engines scan` runs without the cuVS extension.
 
+All figures of this section were measured with the earlier revision of this
+branch, in which the same cuVS commit with the same dependency commits was
+built by hand outside `setup.py`. None was measured again with a cuVS that
+`setup.py` built.
+
 The synthetic default is the layout in which the slow calls described
 under "Known limits" were seen (rows in IVF-list order, masks made of whole lists): one run
 measured `cagra_ms` 0.69, 0.88 and 14.5 at `itopk_size` 64, 256 and 1024. Do
@@ -772,7 +913,9 @@ a miss there, and with Bloom masks `failing_exact_filter` counts such
 results. The `truth` record says how far the two truths agree
 (`reference_overlap`; 1 for exact masks).
 
-**Results on 46,499,330 rows.** These figures are one synthetic data set,
+**Results on 46,499,330 rows.** Measured with the earlier revision (cuVS
+built by hand, see the top of this section), not with the build that
+"Build switch" describes. These figures are one synthetic data set,
 one family of filters, one graph and one GPU model; they are not a general
 comparison of the two engines. The data set, its filters and its graph are
 not distributed, so the table cannot be reproduced from this repository.
@@ -844,16 +987,59 @@ under 1 % of the Bloom search plus the graph search at every `M`, and at
 ### 8. Troubleshooting
 
 **`HAS_CUVS` is `False`.** Read `LOAD_ERROR`. `None` means the extension was
-not built: rebuild with `SILVERTORCH_CUVS_PREFIX` set. Otherwise the
+not built: rebuild with `SILVERTORCH_WITH_CUVS=1`. Otherwise the
 extension was built but does not load, and `LOAD_ERROR` holds the import
 error of `silvertorch._C_cuvs`. In that state the module raises "the cuVS
 extension was built but cannot be used: ...", and the cuVS tests and
 `test_oss_imports` fail instead of skipping.
 
-**`libcuvs.so: cannot open shared object file`** (in `LOAD_ERROR`). The cuVS
-prefix moved or was removed after the build. The extension records the
-absolute `<prefix>/lib` as its run-time search path: restore the prefix or
-rebuild against the new location.
+**`libcuvs.so: cannot open shared object file`** (in `LOAD_ERROR`). The
+directory `silvertorch/_cuvs_libs/` is not beside the extension file
+`silvertorch/_C_cuvs*.so`, which looks for the cuVS libraries only there:
+the extension was copied without it, or the directory was deleted. Rebuild
+with the switch, or copy the directory from `build/cuvs/prefix/lib` (all
+`lib*.so` files except `libcuvs_c.so`).
+
+The build stops with one of these sentences:
+
+**`SILVERTORCH_CUVS_PREFIX is no longer supported`.** The variable of
+earlier revisions is set in the environment. Unset it and build with
+`SILVERTORCH_WITH_CUVS=1`.
+
+**`SILVERTORCH_WITH_CUVS='...' is not understood`** (or the same about
+`SILVERTORCH_CUVS_ANY_COMMIT`). Use `1` or `0`.
+
+**`SILVERTORCH_WITH_CUVS is set but CUDA_HOME is not`.** torch found no CUDA
+toolkit: set `CUDA_HOME` (step 2.1 of "Installation").
+
+**`third_party/cuvs_pinned_versions.json ... is missing`.** The copy of the
+repository is incomplete: take the file from the branch.
+
+**`the cuVS sources are not in third_party/cuvs and could not be fetched`.**
+The submodule is empty and the build could not fill it: the tree is not a
+git clone, or git or the network is missing. Build from a git clone and run
+`git submodule update --init third_party/cuvs`.
+
+**`third_party/cuvs is at commit ... but this repository records ...`.**
+The submodule was not updated after the recorded commit moved, or another
+commit was checked out in it. Run
+`git submodule update --init third_party/cuvs`, or set
+`SILVERTORCH_CUVS_ANY_COMMIT=1` to build what is checked out.
+
+**`cmake 4.3 or later is needed to build cuVS`**, or
+**`ninja is needed to build cuVS`**. `pip install cmake ninja` installs
+both into the Python environment.
+
+**`cannot turn TORCH_CUDA_ARCH_LIST entry '...' into a CUDA architecture`.**
+The entry is a name, not a number such as `10.0`. Set
+`SILVERTORCH_CUVS_CUDA_ARCH` to a `CMAKE_CUDA_ARCHITECTURES` value, for
+example `100-real`.
+
+**`the cmake configure step of cuVS failed`** (or `the build of cuVS`, or
+an install step). The output of cmake is above the sentence. The configure
+step needs network access for its dependencies. After a change of the host
+compiler (`CC`, `CXX`), which the build does not notice, remove
+`build/cuvs` and build again.
 
 **`... cuVS needs a multiple of 16 bytes`** or **`embeddings data pointer is
 not 16-byte aligned`.** Pass the table and the queries through

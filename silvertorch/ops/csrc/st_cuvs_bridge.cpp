@@ -5,7 +5,7 @@
 //
 // This is the only translation unit that includes cuVS, RAFT, RMM or CCCL headers, and it
 // includes no torch header. It is host code (g++ -std=c++20, not nvcc). setup.py compiles it
-// with the cuVS prefix include directories ahead of the CUDA toolkit's, because the toolkit
+// with the include directories of its cuVS build ahead of the CUDA toolkit's, because the toolkit
 // bundles an older CCCL than the one libcuvs was built with.
 #include "st_cuvs_bridge.h"
 

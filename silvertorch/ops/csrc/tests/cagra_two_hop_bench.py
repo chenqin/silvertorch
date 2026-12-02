@@ -1717,7 +1717,7 @@ def main() -> int:
             + (
                 f"was built but cannot be used ({LOAD_ERROR}). Fix the load error"
                 if LOAD_ERROR
-                else "this build does not have. Rebuild with SILVERTORCH_CUVS_PREFIX=<cuVS install prefix>"
+                else "this build does not have. Rebuild with SILVERTORCH_WITH_CUVS=1"
             )
             + ", or pass --engines scan."
         )

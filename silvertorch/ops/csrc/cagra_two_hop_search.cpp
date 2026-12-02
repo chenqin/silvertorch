@@ -131,7 +131,7 @@ TORCH_LIBRARY_FRAGMENT(st, m) {
 } // namespace st::ops::cagra_two_hop_search
 
 // Python entry point of the optional extension, so `import silvertorch._C_cuvs`
-// works after a build with SILVERTORCH_CUVS_PREFIX. The ops register through
+// works after a build with SILVERTORCH_WITH_CUVS=1. The ops register through
 // the static initializers above and in cagra_two_hop_search_cuda.cu; the
 // module body is intentionally empty.
 #ifdef TORCH_EXTENSION_NAME

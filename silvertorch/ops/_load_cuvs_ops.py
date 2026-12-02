@@ -5,8 +5,8 @@
 """Loads the optional cuVS extension (silvertorch._C_cuvs), which registers
 torch.ops.st.cagra_two_hop_search and torch.ops.st.cagra_build.
 
-The extension exists only when silvertorch was built with SILVERTORCH_CUVS_PREFIX
-set. Importing this module never raises: check HAS_CUVS, or call require_cuvs().
+The extension exists only when silvertorch was built with SILVERTORCH_WITH_CUVS=1.
+Importing this module never raises: check HAS_CUVS, or call require_cuvs().
 
 Three states: loaded (HAS_CUVS True, LOAD_ERROR None), not built (False, None),
 and built but not loadable (False, LOAD_ERROR holds the import error).
@@ -37,6 +37,6 @@ def require_cuvs() -> None:
             "the cuVS extension was built but cannot be used: " + LOAD_ERROR
         )
     raise RuntimeError(
-        "silvertorch was built without the cuVS extension (set SILVERTORCH_CUVS_PREFIX "
+        "silvertorch was built without the cuVS extension (set SILVERTORCH_WITH_CUVS=1 "
         "and rebuild)"
     )
