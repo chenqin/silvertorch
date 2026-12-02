@@ -20,6 +20,12 @@ from silvertorch.modules.bloom_index_search_module import (  # noqa: F401
 from silvertorch.modules.bloom_index_search_module_builder import (  # noqa: F401
     BloomIndexSearchModuleBuilder,
 )
+from silvertorch.modules.cagra_two_hop_search_module import (  # noqa: F401
+    CagraTwoHopSearchModule,
+)
+from silvertorch.modules.cagra_two_hop_search_module_builder import (  # noqa: F401
+    CagraTwoHopSearchModuleBuilder,
+)
 from silvertorch.modules.filter_query_parser_module import (  # noqa: F401
     FilterQueryParserModule,
 )
@@ -30,6 +36,8 @@ from silvertorch.modules.filter_query_parser_module_builder import (  # noqa: F4
 __all__ = [
     "BloomIndexSearchModule",
     "BloomIndexSearchModuleBuilder",
+    "CagraTwoHopSearchModule",
+    "CagraTwoHopSearchModuleBuilder",
     "FilterQueryParserModule",
     "FilterQueryParserModuleBuilder",
 ]

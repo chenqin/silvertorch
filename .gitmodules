@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+[submodule "third_party/cuvs"]
+	path = third_party/cuvs
+	url = https://github.com/chenqin/cuvs.git
+	shallow = true

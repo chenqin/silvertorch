@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Build products
+/build/
+/silvertorch/_C*.so
+/silvertorch/_cuvs_libs/
+*.egg-info/
+__pycache__/

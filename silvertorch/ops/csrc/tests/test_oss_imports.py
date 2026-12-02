@@ -59,6 +59,20 @@ class TestOssModuleImports(unittest.TestCase):
 
         self.assertTrue(callable(FilterQueryParserModuleBuilder))
 
+    def test_import_cagra_two_hop_search_module(self) -> None:
+        from silvertorch.modules.cagra_two_hop_search_module import (
+            CagraTwoHopSearchModule,
+        )
+
+        self.assertTrue(issubclass(CagraTwoHopSearchModule, torch.nn.Module))
+
+    def test_import_cagra_two_hop_search_module_builder(self) -> None:
+        from silvertorch.modules.cagra_two_hop_search_module_builder import (
+            CagraTwoHopSearchModuleBuilder,
+        )
+
+        self.assertTrue(callable(CagraTwoHopSearchModuleBuilder))
+
     def test_modules_init_exports(self) -> None:
         from silvertorch.modules import (
             BloomIndexSearchModule,
@@ -71,6 +85,27 @@ class TestOssModuleImports(unittest.TestCase):
         self.assertIsNotNone(BloomIndexSearchModuleBuilder)
         self.assertIsNotNone(FilterQueryParserModule)
         self.assertIsNotNone(FilterQueryParserModuleBuilder)
+
+    def test_modules_init_exports_cagra(self) -> None:
+        from silvertorch.modules import (
+            CagraTwoHopSearchModule,
+            CagraTwoHopSearchModuleBuilder,
+        )
+
+        self.assertIsNotNone(CagraTwoHopSearchModule)
+        self.assertIsNotNone(CagraTwoHopSearchModuleBuilder)
+
+    def test_import_load_cuvs_ops(self) -> None:
+        """The cuVS loader imports on every build and reports what it found."""
+        from silvertorch.ops import _load_cuvs_ops
+
+        self.assertIsInstance(_load_cuvs_ops.HAS_CUVS, bool)
+        self.assertTrue(callable(_load_cuvs_ops.require_cuvs))
+        # None on a build without the extension and on a working one. Set only
+        # when the extension was built and does not load: a broken build, which
+        # must fail here instead of passing as "not built" (the cuVS tests
+        # would all skip).
+        self.assertIsNone(_load_cuvs_ops.LOAD_ERROR, _load_cuvs_ops.LOAD_ERROR)
 
 
 class TestOssOpsRegistered(unittest.TestCase):
@@ -87,6 +122,16 @@ class TestOssOpsRegistered(unittest.TestCase):
 
     def test_generate_column_info_registered(self) -> None:
         self.assertTrue(hasattr(torch.ops.st, "generate_column_info_for_clusters"))
+
+    def test_filtering_bit_mask_to_bitset_registered(self) -> None:
+        self.assertTrue(hasattr(torch.ops.st, "filtering_bit_mask_to_bitset"))
+
+    def test_cagra_ops_registered_only_with_cuvs(self) -> None:
+        """The cuVS ops exist exactly when the optional extension was built."""
+        from silvertorch.ops import _load_cuvs_ops
+
+        for name in ("cagra_two_hop_search", "cagra_build"):
+            self.assertEqual(hasattr(torch.ops.st, name), _load_cuvs_ops.HAS_CUVS, name)
 
 
 class TestSetupPyStructure(unittest.TestCase):
